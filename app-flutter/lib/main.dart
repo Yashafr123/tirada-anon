@@ -17078,6 +17078,8 @@ class _ProfileTabState extends State<ProfileTab> {
                 _creatorRow(TIGlyph.bolt, 'Вард', '@WardDeveloper'),
                 const Divider(color: Color(0xFF26262E), height: 1),
                 _creatorRow(TIGlyph.heart, 'Сева', '@Severarin'),
+                const Divider(color: Color(0xFF26262E), height: 1),
+                _creatorRow(TIGlyph.flame, 'Стрелов', '@AltFnDel'),
               ],
             ),
           ),
