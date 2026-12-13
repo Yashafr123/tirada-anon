@@ -3794,7 +3794,6 @@ const Map<String, (String, String, String)> kStr = {
   'follow_sent': ('Ты подписался 👻', 'עקבת 👻', 'Following 👻'),
   'invite_route_btn': ('Пригласить в маршрут на вечер', 'הזמן למסלול הערב', 'Invite to evening route'),
   'invite_friend_btn': ('Пригласить в друзья', 'הזמן לחברים', 'Invite as friend'),
-  'invite_sent': ('Приглашение отправлено', 'ההזמנה נשלחה', 'Invitation sent'),
   'invite_accept': ('Принять', 'אשר', 'Accept'),
   'invite_decline': ('Отклонить', 'דחה', 'Decline'),
   'ping_msg_text': ('{t}', '{t}', '{t}'),
