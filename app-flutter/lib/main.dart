@@ -1,4 +1,4 @@
-// TiradA anon — native app (Flutter), v2.0.33.
+// TiradA anon — native app (Flutter), v2.0.35.
 //
 // A premium design system over the same product: token-driven colors,
 // spacing and type (Inter / Montserrat / Unbounded), a shared component
@@ -16,6 +16,7 @@ import 'dart:ui' as ui;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart'
     show rootBundle, HapticFeedback;
+import 'package:audioplayers/audioplayers.dart';
 import 'package:firebase_core/firebase_core.dart';
 import 'package:firebase_messaging/firebase_messaging.dart';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
@@ -246,6 +247,80 @@ Future<void> main() async {
     FirebaseMessaging.onBackgroundMessage(_fcmBackgroundHandler);
   } catch (_) {}
   runApp(const TiradaApp());
+  // v2.0.35: background track («Blank Shell», owner's pick) — starts
+  // after the first frame, never blocks launch; failure is silent.
+  unawaited(Bgm.init());
+}
+
+/* v2.0.35: background music. One bundled track, looped, moderate
+   volume. On by default (owner's choice); the header speaker button
+   toggles it and the choice persists in prefs ('bgm_enabled').
+   Pauses when the app leaves the foreground, resumes on return —
+   only if enabled. Every player call is guarded: a broken audio
+   stack must never take the app down. */
+class Bgm {
+  Bgm._();
+  static final AudioPlayer _player = AudioPlayer();
+  static final ValueNotifier<bool> enabled = ValueNotifier<bool>(true);
+  static bool _started = false;
+
+  static Future<void> init() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      enabled.value = prefs.getBool('bgm_enabled') ?? true;
+    } catch (_) {}
+    if (enabled.value) await _start();
+  }
+
+  static Future<void> _start() async {
+    try {
+      await _player.setReleaseMode(ReleaseMode.loop);
+      await _player.setVolume(0.45);
+      // Track ships as base64 text asset (push tooling is UTF-8 only and
+      // the CI workflow cannot decode it); decode to a temp file once.
+      final tmp = File('${Directory.systemTemp.path}/blank_shell.mp3');
+      if (!await tmp.exists() || await tmp.length() == 0) {
+        final b64 = await rootBundle.loadString('assets/audio/blank_shell.mp3.b64');
+        await tmp.writeAsBytes(base64Decode(b64.replaceAll(RegExp(r'\s'), '')), flush: true);
+      }
+      await _player.play(DeviceFileSource(tmp.path));
+      _started = true;
+    } catch (_) {}
+  }
+
+  static Future<void> toggle() async {
+    enabled.value = !enabled.value;
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setBool('bgm_enabled', enabled.value);
+    } catch (_) {}
+    if (enabled.value) {
+      if (_started) {
+        try {
+          await _player.resume();
+        } catch (_) {
+          await _start();
+        }
+      } else {
+        await _start();
+      }
+    } else {
+      try {
+        await _player.pause();
+      } catch (_) {}
+    }
+  }
+
+  static void onLifecycle(AppLifecycleState state) {
+    if (!enabled.value || !_started) return;
+    if (state == AppLifecycleState.resumed) {
+      _player.resume().catchError((_) {});
+    } else if (state == AppLifecycleState.paused ||
+        state == AppLifecycleState.hidden ||
+        state == AppLifecycleState.detached) {
+      _player.pause().catchError((_) {});
+    }
+  }
 }
 
 SupabaseClient get supa => Supabase.instance.client;
@@ -1925,6 +2000,41 @@ class LocalNotify {
 
   /* Android 13+ runtime permission for notifications, via the plugin
      (the same system dialog FCM's requestPermission drives). */
+  /* v2.0.35: repeating local reminders (daily task / weekly quest /
+     evening route / come-back) — RepeatInterval needs no extra
+     timezone package and survives reboots via the plugin. */
+  static Future<void> scheduleRepeat(
+      int id, String title, String body, RepeatInterval every) async {
+    if (!await ensureInit()) return;
+    try {
+      await _plugin.periodicallyShow(
+        id,
+        title,
+        body,
+        every,
+        const NotificationDetails(
+          android: AndroidNotificationDetails(
+            'tirada_general',
+            'TiradA anon',
+            channelDescription: 'Городские уведомления TiradA anon',
+            importance: Importance.high,
+            priority: Priority.high,
+            icon: '@mipmap/ic_launcher',
+          ),
+        ),
+        androidScheduleMode: AndroidScheduleMode.inexactAllowWhileIdle,
+      );
+    } catch (e) {
+      debugPrint('TiradA LocalNotify schedule failed: $e');
+    }
+  }
+
+  static Future<void> cancelScheduled(int id) async {
+    try {
+      await _plugin.cancel(id);
+    } catch (_) {}
+  }
+
   static Future<bool> requestPermission() async {
     try {
       final android = _plugin.resolvePlatformSpecificImplementation<
@@ -2173,6 +2283,166 @@ class EventPush {
       {'event': 'checkin', 'place_id': place.id, 'place_name': place.name},
       'checkin',
     );
+  }
+}
+
+/* v2.0.35: ONE gate for every notification type (owner: «все виды
+   сообщений, я должен получать» + «ВСЁ ВСЁ»). Each type has a
+   Settings toggle (prefs notif_<key>, default ON — nothing is
+   muted unless the user mutes it). Delivery paths, all free:
+   FCM push via send-fcm for pings/check-ins (app killed), local
+   notifications from the 30 s poll while the app lives, and
+   repeating local reminders for tasks/quest/route/comeback. */
+class NotifCenter {
+  static const keys = <String>[
+    'msg', 'chat', 'reply', 'mention', 'react',
+    'invite', 'invite_answer', 'nearby', 'friends', 'deal',
+    'quest', 'task_done', 'route', 'follow', 'system',
+    'comeback', 'votes', 'photos', 'streak', 'rain', 'steps',
+  ];
+
+  static Future<bool> enabled(String key) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      return prefs.getBool('notif_$key') ?? true;
+    } catch (_) {
+      return true;
+    }
+  }
+
+  static Future<void> show(String key, String title, String body) async {
+    if (!await enabled(key)) return;
+    await LocalNotify.show(title, body);
+  }
+
+  /* Repeating reminders, (re)armed on every app start so toggles
+     and language changes take effect. Ids are stable per type. */
+  static Future<void> scheduleAll() async {
+    await LocalNotify.ensureInit();
+    await LocalNotify.requestPermission();
+    if (await enabled('quest')) {
+      await LocalNotify.scheduleRepeat(3501, tr('nt_daily_title'),
+          tr('nt_daily_body'), RepeatInterval.daily);
+      await LocalNotify.scheduleRepeat(3502, tr('nt_weekly_title'),
+          tr('nt_weekly_body'), RepeatInterval.weekly);
+    } else {
+      await LocalNotify.cancelScheduled(3501);
+      await LocalNotify.cancelScheduled(3502);
+    }
+    if (await enabled('route')) {
+      await LocalNotify.scheduleRepeat(3503, tr('nt_route_title'),
+          tr('nt_route_body'), RepeatInterval.daily);
+    } else {
+      await LocalNotify.cancelScheduled(3503);
+    }
+    if (await enabled('comeback')) {
+      await LocalNotify.scheduleRepeat(3504, tr('nt_comeback_title'),
+          tr('nt_comeback_body'), RepeatInterval.weekly);
+    } else {
+      await LocalNotify.cancelScheduled(3504);
+    }
+  }
+
+  /* A fresh incoming ping → the right notification type. [myName]
+     is my display name for @mention detection in the general chat. */
+  static Future<void> forPing(Ping p, {String? myName}) async {
+    final who = p.from.mode == 'ghost' ? tr('ghost') : p.from.name;
+    final text = (p.placeName ?? '').trim();
+    switch (p.kind) {
+      case 'msg':
+        await show(
+            p.placeId != null && p.placeId!.isNotEmpty ? 'reply' : 'msg',
+            who,
+            text);
+        break;
+      case 'chat':
+        final mentioned = myName != null &&
+            myName.isNotEmpty &&
+            text.toLowerCase().contains('@${myName.toLowerCase()}');
+        await show(mentioned ? 'mention' : 'chat', who,
+            trf('ping_chat_text', {'t': text}));
+        break;
+      case 'react':
+        await show('react', who, trf('ping_react_text', {'t': text}));
+        break;
+      case 'invite':
+      case 'invite_route':
+      case 'invite_friend':
+        await show('invite', who, pingBodyText(p));
+        break;
+      case 'invite_accepted':
+      case 'invite_declined':
+        await show('invite_answer', who, pingBodyText(p));
+        break;
+      case 'follow':
+        await show('follow', who, tr('ping_follow_text'));
+        break;
+      case 'system':
+        await show('system', 'TiradA anon', text);
+        break;
+      default: // hi / sticker — the original приветы
+        await show('friends', who, pingBodyText(p));
+    }
+  }
+}
+
+/* Human body line for any ping kind (inbox cards + notifications). */
+String pingBodyText(Ping p) {
+  final t = (p.placeName ?? '').trim();
+  switch (p.kind) {
+    case 'msg':
+      return t;
+    case 'chat':
+      return trf('ping_chat_text', {'t': t});
+    case 'react':
+      return trf('ping_react_text', {'t': t});
+    case 'invite':
+      return trf('ping_invite_text', {'place': p.place?.name ?? t});
+    case 'invite_route':
+      return trf('ping_invite_route_text', {'t': t});
+    case 'invite_friend':
+      return tr('ping_invite_friend_text');
+    case 'invite_accepted':
+      return trf('ping_accepted_text', {'t': t});
+    case 'invite_declined':
+      return trf('ping_declined_text', {'t': t});
+    case 'follow':
+      return tr('ping_follow_text');
+    case 'system':
+      return t;
+    case 'sticker':
+      return '👻';
+    default:
+      return tr('ping_hi_text');
+  }
+}
+
+/* Send any ping kind (chat/invite/follow/…) + fire the FCM event.
+   Payload text rides in place_name, an optional target id (reply
+   target / reacted message / place) in place_id — the columns the
+   pings table already has, so this works with no schema change. */
+Future<String?> sendPingKind({
+  required String toId,
+  required String kind,
+  String? text,
+  String? targetId,
+}) async {
+  final uid = myUidOrNull;
+  if (uid == null) return null;
+  try {
+    final row = await supa.from('pings').insert({
+      'from_id': uid,
+      'to_id': toId,
+      'kind': kind,
+      if (text != null) 'place_name': text,
+      if (targetId != null) 'place_id': targetId,
+    }).select('id').single();
+    final id = (row as Map)['id']?.toString();
+    if (id != null) EventPush.ping(id);
+    return id;
+  } catch (e) {
+    debugPrint('TiradA ping ($kind) insert failed: $e');
+    return null;
   }
 }
 
@@ -3495,6 +3765,60 @@ const Map<String, (String, String, String)> kStr = {
   'notif_streak': ('Серия под угрозой', 'רצף בסכנה', 'Streak at risk'),
   'notif_rain': ('Дождь в городе', 'גשם בעיר', 'Rain in the city'),
   'notif_steps': ('Цели шагов', 'יעדי צעדים', 'Step goals'),
+  /* v2.0.35: chat + every notification type (owner: «ВСЁ ВСЁ»). */
+  'notif_msg': ('Личные сообщения', 'הודעות אישיות', 'Direct messages'),
+  'notif_chat': ('Общий чат призраков', 'צ׳אט כללי של רוחות', 'Ghost general chat'),
+  'notif_reply': ('Ответы на твои сообщения', 'תשובות להודעות שלך', 'Replies to you'),
+  'notif_mention': ('Упоминания (@)', 'אזכורים (@)', 'Mentions (@)'),
+  'notif_react': ('Реакции на твои сообщения', 'תגובות להודעות שלך', 'Reactions to you'),
+  'notif_invite': ('Приглашения', 'הזמנות', 'Invitations'),
+  'notif_invite_answer': ('Ответы на твои приглашения', 'תשובות להזמנות שלך', 'Answers to your invites'),
+  'notif_nearby': ('Призраки рядом', 'רוחות בקרבת מקום', 'Ghosts nearby'),
+  'notif_deal': ('«Я в деле» и движ рядом', '«אני בפנים» ותנועה ליד', '“I’m in” and action nearby'),
+  'notif_task_done': ('Задание выполнено', 'משימה הושלמה', 'Task complete'),
+  'notif_route': ('Маршрут на вечер', 'מסלול לערב', 'Evening route'),
+  'notif_follow': ('Новые подписчики и друзья', 'עוקבים וחברים חדשים', 'New followers and friends'),
+  'notif_system': ('Системные объявления', 'הודעות מערכת', 'System announcements'),
+  'notif_comeback': ('Напоминание вернуться', 'תזכורת לחזור', 'Come-back reminder'),
+  'chat_title': ('Чат призраков', 'צ׳אט הרוחות', 'Ghost chat'),
+  'chat_general': ('Общий чат всех призраков', 'צ׳אט כללי לכל הרוחות', 'General chat of all ghosts'),
+  'chat_open': ('Открыть общий чат', 'פתח צ׳אט כללי', 'Open general chat'),
+  'chat_hint': ('Сообщение…', 'הודעה…', 'Message…'),
+  'chat_empty': ('Пока тихо. Напиши первым 👻', 'שקט בינתיים. כתוב ראשון 👻', 'Quiet so far. Say hi first 👻'),
+  'chat_guest': ('Чат доступен после входа', 'הצ׳אט זמין אחרי כניסה', 'Chat needs sign-in'),
+  'chat_write': ('Написать', 'כתוב הודעה', 'Message'),
+  'chat_reply_to': ('Ответ на: {t}', 'תשובה ל: {t}', 'Reply to: {t}'),
+  'chat_you': ('Ты', 'אתה', 'You'),
+  'chat_send_fail': ('Не отправилось. Проверь сеть и вход.', 'לא נשלח. בדוק רשת וכניסה.', 'Not sent. Check network and sign-in.'),
+  'follow_btn': ('Подписаться', 'עקוב', 'Follow'),
+  'follow_sent': ('Ты подписался 👻', 'עקבת 👻', 'Following 👻'),
+  'invite_route_btn': ('Пригласить в маршрут на вечер', 'הזמן למסלול הערב', 'Invite to evening route'),
+  'invite_friend_btn': ('Пригласить в друзья', 'הזמן לחברים', 'Invite as friend'),
+  'invite_sent': ('Приглашение отправлено', 'ההזמנה נשלחה', 'Invitation sent'),
+  'invite_accept': ('Принять', 'אשר', 'Accept'),
+  'invite_decline': ('Отклонить', 'דחה', 'Decline'),
+  'ping_msg_text': ('{t}', '{t}', '{t}'),
+  'ping_chat_text': ('в общем чате: {t}', 'בצ׳אט הכללי: {t}', 'in general chat: {t}'),
+  'ping_react_text': ('поставил(а) {t} на твоё сообщение', 'הגיב {t} להודעה שלך', 'reacted {t} to your message'),
+  'ping_invite_route_text': ('приглашает тебя в маршрут на вечер: {t}', 'מזמין אותך למסלול הערב: {t}', 'invites you to an evening route: {t}'),
+  'ping_invite_friend_text': ('приглашает тебя в друзья', 'מזמין אותך לחברים', 'invites you to be friends'),
+  'ping_accepted_text': ('принял(а) твоё приглашение: {t}', 'אישר את ההזמנה שלך: {t}', 'accepted your invitation: {t}'),
+  'ping_declined_text': ('отклонил(а) твоё приглашение: {t}', 'דחה את ההזמנה שלך: {t}', 'declined your invitation: {t}'),
+  'ping_follow_text': ('подписался(ась) на тебя', 'עוקב אחריך', 'started following you'),
+  'ping_system_text': ('{t}', '{t}', '{t}'),
+  'nt_daily_title': ('Новое задание дня 👻', 'משימת יום חדשה 👻', 'New daily task 👻'),
+  'nt_daily_body': ('Загляни в TiradA — задание дня уже ждёт', 'היכנס ל-TiradA — משימת היום מחכה', 'Open TiradA — today’s task is waiting'),
+  'nt_weekly_title': ('Новый еженедельный квест', 'קווסט שבועי חדש', 'New weekly quest'),
+  'nt_weekly_body': ('Неделя началась — квест призраков открыт', 'השבוע התחיל — הקווסט פתוח', 'The week started — the ghost quest is open'),
+  'nt_route_title': ('Маршрут на вечер 🌙', 'מסלול לערב 🌙', 'Evening route 🌙'),
+  'nt_route_body': ('Собери маршрут из трёх точек и зови призраков', 'בנה מסלול משלוש נקודות והזמן רוחות', 'Build a 3-stop route and invite ghosts'),
+  'nt_comeback_title': ('Призраки скучают 👻', 'הרוחות מתגעגעות 👻', 'The ghosts miss you 👻'),
+  'nt_comeback_body': ('Загляни на карту — там движ', 'הצץ במפה — יש תנועה', 'Check the map — things are happening'),
+  'nt_task_done': ('Задание выполнено 🎉', 'המשימה הושלמה 🎉', 'Task complete 🎉'),
+  'nt_friend_online': ('{n} появился(ась) на карте', '{n} הופיע במפה', '{n} appeared on the map'),
+  'nt_new_ghost': ('Новый призрак в TiradA 👻', 'רוח חדשה ב-TiradA 👻', 'A new ghost joined TiradA 👻'),
+  'nt_nearby': ('Призрак рядом с тобой 👻', 'רוח לידך 👻', 'A ghost is near you 👻'),
+  'nt_deal_nearby': ('Движ рядом: кто-то в деле 🔥', 'תנועה ליד: מישהו בפנים 🔥', 'Action nearby: someone is in 🔥'),
   'in_deal_btn': ('Ты в деле', 'אתה בפנים', "You're in"),
   // __MORE_KEYS__
 };
@@ -6244,6 +6568,11 @@ class _HomePageState extends State<HomePage>
   bool _pingSheetOpen = false;
   /* v2.0.28: the expired-ping cleanup runs once per launch. */
   bool _pingsCleanupDone = false;
+  /* v2.0.35: ping ids already turned into notifications this launch. */
+  final Set<String> _notifiedPingIds = {};
+  /* v2.0.35: friend ids seen online / known at all (appeared + new). */
+  Set<String>? _knownFriendIds;
+  Set<String> _onlineFriendIds = {};
   Timer? _friendsTimer;
   LatLng? _lastCitySyncPos; // last position the city auto-sync judged
   bool _entryCitySynced = false; // v2.0.33: nearest city won this entry
@@ -6313,6 +6642,7 @@ class _HomePageState extends State<HomePage>
      fresh presence stamp the same way. */
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
+    Bgm.onLifecycle(state);
     if (state == AppLifecycleState.detached) {
       LocationService.markOffline();
     } else if (state == AppLifecycleState.resumed) {
@@ -6346,7 +6676,12 @@ class _HomePageState extends State<HomePage>
     if (msg == null || !mounted) return;
     try {
       final type = (msg.data['type'] as String?) ?? '';
-      const known = {'quest', 'friends', 'votes', 'photos', 'streak', 'rain', 'steps'};
+      const known = {
+        'quest', 'friends', 'votes', 'photos', 'streak', 'rain', 'steps',
+        'msg', 'chat', 'reply', 'mention', 'react', 'invite',
+        'invite_answer', 'nearby', 'deal', 'task_done', 'route',
+        'follow', 'system', 'comeback', 'ping', 'checkin',
+      };
       if (known.contains(type)) {
         final prefs = await SharedPreferences.getInstance();
         if (!(prefs.getBool('notif_$type') ?? true)) return;
@@ -6431,6 +6766,8 @@ class _HomePageState extends State<HomePage>
         _cleanupExpiredPings();
         _persistLocal();
         PushService.registerCurrent(); // FCM token → device_tokens
+        // v2.0.35: arm every repeating reminder + permission ask.
+        NotifCenter.scheduleAll();
       }
       // v2.0.14: reconcile the streak with its prefs-owned truth
       // (seed from stats on first run, zero a broken streak) and
@@ -6511,6 +6848,10 @@ class _HomePageState extends State<HomePage>
   }
 
   void _bumpStat(String key, int delta) {
+    // v2.0.35: «задание выполнено» notification.
+    if (key == 'tasks' || key == 'quests') {
+      NotifCenter.show('task_done', tr('nt_task_done'), '');
+    }
     setState(() => _stats[key] = statInt(_stats, key) + delta);
     _saveStats();
     // Every stat bump in this app is a meaningful action (task /
@@ -6565,6 +6906,25 @@ class _HomePageState extends State<HomePage>
           if (a.online != b.online) return a.online ? -1 : 1;
           return a.name.toLowerCase().compareTo(b.name.toLowerCase());
         });
+      // v2.0.35: «друг появился на карте» + «новый призрак».
+      final known = _knownFriendIds;
+      if (known != null) {
+        for (final f in list) {
+          if (!known.contains(f.id)) {
+            NotifCenter.show('follow', tr('nt_new_ghost'),
+                f.mode == 'ghost' ? tr('ghost') : f.name);
+          } else if (f.online && !_onlineFriendIds.contains(f.id)) {
+            NotifCenter.show(
+                'friends',
+                trf('nt_friend_online', {
+                  'n': f.mode == 'ghost' ? tr('ghost') : f.name,
+                }),
+                '');
+          }
+        }
+      }
+      _knownFriendIds = {for (final f in list) f.id};
+      _onlineFriendIds = {for (final f in list) if (f.online) f.id};
       setState(() => _friends = list);
     } catch (_) {}
   }
@@ -6605,7 +6965,7 @@ class _HomePageState extends State<HomePage>
           .eq('to_id', uid)
           .gte('created_at', cutoff.toIso8601String())
           .order('created_at', ascending: false)
-          .limit(30);
+          .limit(100);
       final list = rows as List;
       if (list.isEmpty) {
         if (mounted && _pings.isNotEmpty) setState(() => _pings = []);
@@ -6626,8 +6986,10 @@ class _HomePageState extends State<HomePage>
         }
       }
       if (!mounted) return;
-      setState(() {
-        _pings = [
+      // v2.0.35: every fresh ping also becomes a system
+      // notification of its type (dedup by id across polls) —
+      // chat kinds included, they just don't sit in the inbox.
+      final built = <Ping>[
           for (final r in list)
             if (byId.containsKey(r['from_id']) &&
                 // v2.0.28: the 24 h rule, enforced again on the
@@ -6654,6 +7016,20 @@ class _HomePageState extends State<HomePage>
                         DateTime.now(),
                 seen: r['seen_at'] != null,
               ),
+      ];
+      for (final p in built) {
+        if (!p.seen && !_notifiedPingIds.contains(p.id)) {
+          _notifiedPingIds.add(p.id);
+          NotifCenter.forPing(p,
+              myName: (_profile?['name'] ?? '').toString());
+        }
+      }
+      setState(() {
+        // Chat lives in its own pages; the inbox keeps приветы,
+        // invites, follows, reactions, system and answers.
+        _pings = [
+          for (final p in built)
+            if (p.kind != 'msg' && p.kind != 'chat') p,
         ];
       });
       // v2.0.19: surface what arrived (launch sheet / new arrivals).
@@ -6683,6 +7059,7 @@ class _HomePageState extends State<HomePage>
           .from('pings')
           .delete()
           .eq('to_id', uid)
+          .not('kind', 'in', '(msg,chat,react)')
           .lt('created_at', cutoff);
     } catch (e) {
       debugPrint('TiradA pings cleanup (incoming) failed: $e');
@@ -6692,6 +7069,7 @@ class _HomePageState extends State<HomePage>
           .from('pings')
           .delete()
           .eq('from_id', uid)
+          .not('kind', 'in', '(msg,chat,react)')
           .lt('created_at', cutoff);
     } catch (e) {
       debugPrint('TiradA pings cleanup (sent) failed: $e');
@@ -7260,8 +7638,40 @@ class _HomePageState extends State<HomePage>
             ),
           ],
           const SizedBox(width: 8),
+          _bgmButton(),
+          const SizedBox(width: 8),
           _profileButton(),
         ],
+      ),
+    );
+  }
+
+  /* v2.0.35: background-music toggle in the header, next to the
+     profile button — speaker on/off, state persists (see Bgm). */
+  Widget _bgmButton() {
+    return ValueListenableBuilder<bool>(
+      valueListenable: Bgm.enabled,
+      builder: (_, on, __) => GestureDetector(
+        onTap: () {
+          HapticFeedback.selectionClick();
+          Bgm.toggle();
+        },
+        child: Container(
+          width: 38,
+          height: 38,
+          alignment: Alignment.center,
+          decoration: BoxDecoration(
+            shape: BoxShape.circle,
+            color: kSurface,
+            border: Border.all(
+                color: on ? kRed.withOpacity(0.6) : kBorder),
+          ),
+          child: Icon(
+            on ? Icons.volume_up : Icons.volume_off,
+            size: 19,
+            color: on ? T.fire : T.muted,
+          ),
+        ),
       ),
     );
   }
@@ -10017,38 +10427,32 @@ class _MapTabState extends State<MapTab> with WidgetsBindingObserver {
     final ctl = _ctl;
     if (ctl == null || !_styleReady) return;
     final uid = myUidOrNull;
-    if (uid == null) return; // guest: no friends/presence without an account
     try {
-      // v2.0.21: one friends system — the map shows EVERY registered
-      // user (except me), not just accepted friendships. Both fetches
-      // capped at 500; the visibility rules below are unchanged
-      // (mode 'offline' is never placed, ghost mode renders ghostly).
-      final profs = await supa
+      // v2.0.35 (owner: «призраков нужно видеть на карте, сделай
+      // видимых всех»): EVERY registered user who has a location
+      // row stands on the map — ghost mode masked, «Невидимка»
+      // masked as a ghost too, stale rows shown with a grey ring
+      // instead of vanishing. Guests fetch as well; if RLS gives
+      // anon nothing, the map simply stays empty of people.
+      var profQuery = supa
           .from('profiles')
-          .select('id, name, avatar, avatar_url, online, mode, last_seen')
-          .neq('id', uid)
-          .limit(500);
+          .select('id, name, avatar, avatar_url, online, mode, last_seen');
+      if (uid != null) profQuery = profQuery.neq('id', uid);
+      final profs = await profQuery.limit(1000);
       if ((profs as List).isEmpty) return;
       final locs = await supa
           .from('profile_locations')
           .select('user_id, lat, lng, updated_at')
-          .limit(500);
-      final locMap = <String, (double, double)>{};
+          .limit(1000);
+      final locMap = <String, (double, double, bool)>{};
       for (final l in locs as List) {
-        /* v2.0.33: a location row freezes the moment its owner's
-           app dies — a stale row must not keep a person standing on
-           the map as if he were here now (owner: «неправильное
-           местоположение»). Live phones re-write the row on every
-           presence cycle (30 s foreground / 5 min background), so
-           the same 7-minute window as presence applies. */
         final upd = DateTime.tryParse((l['updated_at'] ?? '').toString());
-        if (upd == null ||
-            DateTime.now().difference(upd) >= kPresenceWindow) {
-          continue;
-        }
+        final fresh = upd != null &&
+            DateTime.now().difference(upd) < kPresenceWindow;
         locMap[l['user_id'] as String] = (
           (l['lat'] as num).toDouble(),
           (l['lng'] as num).toDouble(),
+          fresh,
         );
       }
       // Remove only the previous friend markers — clearSymbols() would
@@ -10066,7 +10470,8 @@ class _MapTabState extends State<MapTab> with WidgetsBindingObserver {
         final loc = locMap[id];
         if (loc == null) continue;
         final mode = p['mode'] as String?;
-        if (mode == 'offline') continue;
+        // v2.0.35: nobody is filtered out — «Невидимка» renders as
+        // a masked ghost like ghost mode (name/avatar hidden).
         /* v2.0.25: ghost mode is masked at construction (same rule
            as friendFromProfile) — the marker bitmap then has no
            photo to draw and falls into its ghost branch. Before,
@@ -10075,19 +10480,22 @@ class _MapTabState extends State<MapTab> with WidgetsBindingObserver {
            stood on the map with his real face. */
         final pLastSeen =
             DateTime.tryParse((p['last_seen'] ?? '').toString());
+        final masked = mode == 'ghost' || mode == 'offline';
         final friend = Friend(
           id: id,
-          name: mode == 'ghost'
+          name: masked
               ? tr('ghost')
               : ((p['name'] as String?) ?? tr('ghost')),
-          avatar: mode == 'ghost' ? null : p['avatar'] as String?,
-          avatarUrl: mode == 'ghost' ? null : p['avatar_url'] as String?,
-          mode: mode,
-          online: effectiveOnline(p['online'] == true, pLastSeen),
+          avatar: masked ? null : p['avatar'] as String?,
+          avatarUrl: masked ? null : p['avatar_url'] as String?,
+          mode: masked ? 'ghost' : mode,
+          online: loc.$3 && effectiveOnline(p['online'] == true, pLastSeen),
           lastSeen: pLastSeen,
           lat: loc.$1,
           lng: loc.$2,
         );
+        // v2.0.35: a ghost newly standing near me → notification.
+        _maybeNotifyNearby(friend);
         final marker = await _friendMarker(friend);
         await ctl.addImage('friend-$id', marker);
         final sym = await ctl.addSymbol(
@@ -10108,6 +10516,22 @@ class _MapTabState extends State<MapTab> with WidgetsBindingObserver {
         _fadeInSymbols(added);
       }
     } catch (_) {}
+  }
+
+  /* v2.0.35: «новый призрак рядом» / «движ рядом» — once per user
+     per launch, only for a fresh location within ~1 km of me. */
+  final Set<String> _nearbyNotified = {};
+  void _maybeNotifyNearby(Friend f) {
+    if (!f.online || f.lat == null || f.lng == null) return;
+    if (_nearbyNotified.contains(f.id)) return;
+    final me = myLocationNotifier.value;
+    if (me == null) return;
+    final d = Geolocator.distanceBetween(
+        me.latitude, me.longitude, f.lat!, f.lng!);
+    if (d > 1000) return;
+    _nearbyNotified.add(f.id);
+    NotifCenter.show('nearby', tr('nt_nearby'),
+        f.mode == 'ghost' ? tr('ghost') : f.name);
   }
 
   /* Friend markers fade in over ~270 ms instead of popping onto the map. */
@@ -14978,6 +15402,24 @@ class PingCard extends StatelessWidget {
     );
   }
 
+  Future<void> _answerInvite(BuildContext context, bool accept) async {
+    final p = ping;
+    final what = p.kind == 'invite'
+        ? (p.place?.name ?? p.placeName ?? '')
+        : p.kind == 'invite_route'
+            ? (p.placeName ?? '')
+            : tr('invite_friend_btn');
+    final id = await sendPingKind(
+      toId: p.from.id,
+      kind: accept ? 'invite_accepted' : 'invite_declined',
+      text: what,
+      targetId: p.id,
+    );
+    if (context.mounted) {
+      snack(context, id != null ? tr('invite_sent') : tr('friends_error'));
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final p = ping;
@@ -15042,8 +15484,37 @@ class PingCard extends StatelessWidget {
             Text(tr('ping_hi_text'), style: T.body(16))
           else if (p.kind == 'invite')
             _inviteBody(context)
-          else if (p.sticker != null)
-            stickerImage(p.sticker!, size: stickerSize),
+          else if (p.kind == 'sticker' && p.sticker != null)
+            stickerImage(p.sticker!, size: stickerSize)
+          else
+            Text(pingBodyText(p), style: T.body(15)),
+          // v2.0.35: answer an invitation right from the card —
+          // the inviter gets an invite_accepted/declined ping
+          // (and its notification) back.
+          if (p.kind == 'invite' ||
+              p.kind == 'invite_route' ||
+              p.kind == 'invite_friend') ...[
+            const SizedBox(height: T.s8),
+            Row(
+              children: [
+                Expanded(
+                  child: FireButton(
+                    text: tr('invite_accept'),
+                    small: true,
+                    onPressed: () => _answerInvite(context, true),
+                  ),
+                ),
+                const SizedBox(width: T.s12),
+                Expanded(
+                  child: GhostButton(
+                    text: tr('invite_decline'),
+                    small: true,
+                    onPressed: () => _answerInvite(context, false),
+                  ),
+                ),
+              ],
+            ),
+          ],
           if (canSave) ...[
             const SizedBox(height: T.s8),
             if (saved)
@@ -15574,6 +16045,55 @@ class _FriendSheetState extends State<FriendSheet> {
     }
   }
 
+  /* v2.0.35: DM chat, follow, route/friend invites. */
+  void _openDm() {
+    if (myUidOrNull == null) {
+      _promptLogin();
+      return;
+    }
+    Navigator.of(context).push(
+      MaterialPageRoute<void>(builder: (_) => DmPage(friend: widget.friend)),
+    );
+  }
+
+  Future<void> _follow() async {
+    if (myUidOrNull == null) {
+      _promptLogin();
+      return;
+    }
+    final id = await sendPingKind(toId: widget.friend.id, kind: 'follow');
+    if (mounted) {
+      snack(context, id != null ? tr('follow_sent') : tr('friends_error'));
+    }
+  }
+
+  Future<void> _inviteRoute() async {
+    if (myUidOrNull == null) {
+      _promptLogin();
+      return;
+    }
+    final id = await sendPingKind(
+      toId: widget.friend.id,
+      kind: 'invite_route',
+      text: tr('nt_route_body'),
+    );
+    if (mounted) {
+      snack(context, id != null ? tr('invite_sent') : tr('friends_error'));
+    }
+  }
+
+  Future<void> _inviteFriend() async {
+    if (myUidOrNull == null) {
+      _promptLogin();
+      return;
+    }
+    final id =
+        await sendPingKind(toId: widget.friend.id, kind: 'invite_friend');
+    if (mounted) {
+      snack(context, id != null ? tr('invite_sent') : tr('friends_error'));
+    }
+  }
+
   Future<void> _openStickers() async {
     if (myUidOrNull == null) {
       _promptLogin();
@@ -15671,6 +16191,42 @@ class _FriendSheetState extends State<FriendSheet> {
               small: true,
               icon: TIGlyph.paperPlane,
               onPressed: _openInvitePlace,
+            ),
+            const SizedBox(height: T.s12),
+            Row(
+              children: [
+                Expanded(
+                  child: FireButton(
+                    text: tr('chat_write'),
+                    small: true,
+                    icon: TIGlyph.chat,
+                    onPressed: _openDm,
+                  ),
+                ),
+                const SizedBox(width: T.s12),
+                Expanded(
+                  child: GhostButton(
+                    text: tr('follow_btn'),
+                    small: true,
+                    icon: TIGlyph.plus,
+                    onPressed: _follow,
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: T.s12),
+            GhostButton(
+              text: tr('invite_route_btn'),
+              small: true,
+              icon: TIGlyph.routePath,
+              onPressed: _inviteRoute,
+            ),
+            const SizedBox(height: T.s12),
+            GhostButton(
+              text: tr('invite_friend_btn'),
+              small: true,
+              icon: TIGlyph.users,
+              onPressed: _inviteFriend,
             ),
           ],
         ),
@@ -16267,6 +16823,16 @@ class _FriendsTabState extends State<FriendsTab> {
       child: ListView(
         padding: const EdgeInsets.fromLTRB(T.s16, T.s12, T.s16, T.s24),
         children: [
+          FireButton(
+            text: tr('chat_open'),
+            icon: TIGlyph.chat,
+            onPressed: () {
+              Navigator.of(context).push(
+                MaterialPageRoute<void>(builder: (_) => const ChatPage()),
+              );
+            },
+          ),
+          const SizedBox(height: T.s16),
           TextField(
             controller: _searchCtrl,
             style: T.body(15),
@@ -16535,8 +17101,22 @@ class _ProfileTabState extends State<ProfileTab> {
 
   /* (prefs key, kStr label key) — labels resolve through tr(). */
   static const _notifKinds = <(String, String)>[
-    ('quest', 'notif_quest'),
+    ('msg', 'notif_msg'),
+    ('chat', 'notif_chat'),
+    ('reply', 'notif_reply'),
+    ('mention', 'notif_mention'),
+    ('react', 'notif_react'),
+    ('invite', 'notif_invite'),
+    ('invite_answer', 'notif_invite_answer'),
+    ('nearby', 'notif_nearby'),
     ('friends', 'notif_friends'),
+    ('deal', 'notif_deal'),
+    ('quest', 'notif_quest'),
+    ('task_done', 'notif_task_done'),
+    ('route', 'notif_route'),
+    ('follow', 'notif_follow'),
+    ('system', 'notif_system'),
+    ('comeback', 'notif_comeback'),
     ('votes', 'notif_votes'),
     ('photos', 'notif_photos'),
     ('streak', 'notif_streak'),
@@ -17045,7 +17625,7 @@ class _ProfileTabState extends State<ProfileTab> {
                 Center(child: glowIcon(118)),
                 const SizedBox(height: 12),
                 Text(
-                  'TiradA anon · 2.0.31',
+                  'TiradA anon · 2.0.35',
                   textAlign: TextAlign.center,
                   style: T.body(11.5, color: T.faint),
                 ),
@@ -17061,7 +17641,7 @@ class _ProfileTabState extends State<ProfileTab> {
                   mainAxisAlignment: MainAxisAlignment.center,
                   children: [
                     _socialButton(
-                        TIGlyph.paperPlane, 'https://t.me/anoncarmiel'),
+                        TIGlyph.paperPlane, 'https://t.me/+46AgVlFDuGw5NTg8'),
                     const SizedBox(width: 16),
                     _socialButton(TIGlyph.camera,
                         'https://www.instagram.com/black_prince_1.8'),
@@ -17790,4 +18370,487 @@ class _ProfileTabState extends State<ProfileTab> {
       ),
     );
   }
+}
+
+/* ================= v2.0.35: CHAT (owner: «общий чат для всех
+   призраков» + личные сообщения + «ВСЁ ВСЁ») =================
+   Transport = the existing pings table (no schema change needed,
+   RLS + FCM path already proven):
+   · kind 'chat' — general chat of ALL ghosts: one row fanned out
+     to every registered profile; reading dedupes by
+     (from_id, text, minute). place_name = text,
+     place_id = reply-target ping id (nullable).
+   · kind 'msg' — direct message to one user, same payload.
+   · kind 'react' — emoji reaction to a message: place_name =
+     emoji, place_id = the message ping id, to_id = its author.
+   Mentions are plain @name in the text (notification type
+   'mention' fires for the named user). Polling every 12 s while
+   a chat page is open; the 30 s HomePage cadence + FCM cover
+   notifications when it is closed. */
+
+class _ChatMsg {
+  final String id;
+  final String fromId;
+  final String fromName;
+  final String text;
+  final String? replyTo;
+  final DateTime at;
+  const _ChatMsg({
+    required this.id,
+    required this.fromId,
+    required this.fromName,
+    required this.text,
+    required this.replyTo,
+    required this.at,
+  });
+}
+
+Future<Map<String, Friend>> _profilesById(Set<String> ids) async {
+  final out = <String, Friend>{};
+  if (ids.isEmpty) return out;
+  try {
+    final profs = await supa
+        .from('profiles')
+        .select('id, name, avatar, avatar_url, online, mode, city, last_seen')
+        .inFilter('id', ids.toList());
+    for (final p in profs as List) {
+      final m = Map<String, dynamic>.from(p as Map);
+      out[m['id'] as String] = friendFromProfile(m);
+    }
+  } catch (e) {
+    debugPrint('TiradA chat profiles failed: $e');
+  }
+  return out;
+}
+
+/* Shared chat surface for the general ghost chat and DMs. */
+class _ChatSurface extends StatefulWidget {
+  final String kind; // 'chat' | 'msg'
+  final Friend? peer; // DM only
+  final String title;
+  const _ChatSurface({required this.kind, required this.title, this.peer});
+
+  @override
+  State<_ChatSurface> createState() => _ChatSurfaceState();
+}
+
+class _ChatSurfaceState extends State<_ChatSurface> {
+  final _ctrl = TextEditingController();
+  final _scroll = ScrollController();
+  List<_ChatMsg> _msgs = [];
+  Map<String, List<String>> _reactions = {};
+  _ChatMsg? _replyTo;
+  Timer? _timer;
+  bool _loading = true;
+  bool _sending = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _load();
+    _timer = Timer.periodic(const Duration(seconds: 12), (_) => _load());
+  }
+
+  @override
+  void dispose() {
+    _timer?.cancel();
+    _ctrl.dispose();
+    _scroll.dispose();
+    super.dispose();
+  }
+
+  Future<void> _load() async {
+    final uid = myUidOrNull;
+    if (uid == null) {
+      if (mounted) setState(() => _loading = false);
+      return;
+    }
+    try {
+      var q = supa
+          .from('pings')
+          .select('id, from_id, to_id, kind, place_id, place_name, created_at')
+          .eq('kind', widget.kind);
+      if (widget.kind == 'msg') {
+        final peer = widget.peer!.id;
+        q = q.or(
+            'and(from_id.eq.$uid,to_id.eq.$peer),and(from_id.eq.$peer,to_id.eq.$uid)');
+      } else {
+        // General chat: rows addressed to me + my own fan-out copies.
+        q = q.or('to_id.eq.$uid,from_id.eq.$uid');
+      }
+      final rows = await q
+          .order('created_at', ascending: false)
+          .limit(300);
+      final list = rows as List;
+      final senderIds = <String>{
+        for (final r in list) (r['from_id'] ?? '').toString(),
+      }..remove('');
+      final byId = await _profilesById(senderIds);
+      final seenKeys = <String>{};
+      final msgs = <_ChatMsg>[];
+      for (final r in list) {
+        final fromId = (r['from_id'] ?? '').toString();
+        final text = (r['place_name'] ?? '').toString();
+        final at =
+            DateTime.tryParse((r['created_at'] ?? '').toString()) ??
+                DateTime.now();
+        // Fan-out dedupe: same sender + text + minute = one message.
+        final key =
+            '$fromId|$text|${at.year}-${at.month}-${at.day} ${at.hour}:${at.minute}';
+        if (!seenKeys.add(key)) continue;
+        final f = byId[fromId];
+        msgs.add(_ChatMsg(
+          id: (r['id'] ?? '').toString(),
+          fromId: fromId,
+          fromName: fromId == uid
+              ? tr('chat_you')
+              : (f == null || f.mode == 'ghost' ? tr('ghost') : f.name),
+          text: text,
+          replyTo: (r['place_id'] ?? '').toString().isEmpty
+              ? null
+              : (r['place_id'] ?? '').toString(),
+          at: at,
+        ));
+      }
+      msgs.sort((a, b) => a.at.compareTo(b.at));
+      // Reactions addressed to me or sent by me, grouped by target.
+      final reacts = <String, List<String>>{};
+      try {
+        final rrows = await supa
+            .from('pings')
+            .select('from_id, place_id, place_name')
+            .eq('kind', 'react')
+            .or('to_id.eq.$uid,from_id.eq.$uid')
+            .order('created_at', ascending: false)
+            .limit(200);
+        for (final r in rrows as List) {
+          final target = (r['place_id'] ?? '').toString();
+          final emoji = (r['place_name'] ?? '').toString();
+          if (target.isEmpty || emoji.isEmpty) continue;
+          reacts.putIfAbsent(target, () => []).add(emoji);
+        }
+      } catch (_) {}
+      if (!mounted) return;
+      final grew = msgs.length != _msgs.length;
+      setState(() {
+        _msgs = msgs;
+        _reactions = reacts;
+        _loading = false;
+      });
+      if (grew && _scroll.hasClients) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (_scroll.hasClients) {
+            _scroll.jumpTo(_scroll.position.maxScrollExtent);
+          }
+        });
+      }
+    } catch (e) {
+      debugPrint('TiradA chat load failed: $e');
+      if (mounted) setState(() => _loading = false);
+    }
+  }
+
+  Future<void> _send() async {
+    final uid = myUidOrNull;
+    final text = _ctrl.text.trim();
+    if (uid == null || text.isEmpty || _sending) return;
+    setState(() => _sending = true);
+    var ok = false;
+    if (widget.kind == 'msg') {
+      ok = await sendPingKind(
+            toId: widget.peer!.id,
+            kind: 'msg',
+            text: text,
+            targetId: _replyTo?.id,
+          ) !=
+          null;
+    } else {
+      // Fan out to every registered ghost (cap 1000).
+      try {
+        final profs = await supa.from('profiles').select('id').limit(1000);
+        final ids = <String>{
+          for (final p in profs as List) (p['id'] ?? '').toString(),
+        }..remove('');
+        ids.remove(uid);
+        for (final toId in ids) {
+          final id = await sendPingKind(
+            toId: toId,
+            kind: 'chat',
+            text: text,
+            targetId: _replyTo?.id,
+          );
+          if (id != null) ok = true;
+        }
+        if (ids.isEmpty) ok = true; // alone so far — nothing to fan out
+      } catch (e) {
+        debugPrint('TiradA general chat fan-out failed: $e');
+      }
+    }
+    if (!mounted) return;
+    setState(() {
+      _sending = false;
+      if (ok) {
+        _ctrl.clear();
+        _replyTo = null;
+      }
+    });
+    if (!ok) {
+      snack(context, tr('chat_send_fail'));
+    } else {
+      _load();
+    }
+  }
+
+  Future<void> _react(_ChatMsg m, String emoji) async {
+    if (m.fromId == myUidOrNull) return;
+    await sendPingKind(
+      toId: m.fromId,
+      kind: 'react',
+      text: emoji,
+      targetId: m.id,
+    );
+    _load();
+  }
+
+  void _messageActions(_ChatMsg m) {
+    showModalBottomSheet<void>(
+      context: context,
+      backgroundColor: Colors.transparent,
+      builder: (ctx) => SheetShell(
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(T.s20, T.s4, T.s20, T.s20),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Row(
+                mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+                children: [
+                  for (final e in ['❤️', '🔥', '😂', '👻', '👍', '😮'])
+                    GestureDetector(
+                      onTap: () {
+                        Navigator.of(ctx).pop();
+                        _react(m, e);
+                      },
+                      child: Text(e, style: const TextStyle(fontSize: 30)),
+                    ),
+                ],
+              ),
+              const SizedBox(height: T.s16),
+              GhostButton(
+                text: trf('chat_reply_to', {'t': m.text}),
+                small: true,
+                icon: TIGlyph.chat,
+                onPressed: () {
+                  Navigator.of(ctx).pop();
+                  setState(() => _replyTo = m);
+                },
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final uid = myUidOrNull;
+    return Scaffold(
+      body: GlowBackground(
+        child: SafeArea(
+          child: Column(
+            children: [
+              Row(
+                children: [
+                  IconButton(
+                    icon: const Icon(Icons.arrow_back, color: T.text),
+                    onPressed: () => Navigator.of(context).pop(),
+                  ),
+                  Expanded(child: Text(widget.title, style: T.head(19))),
+                ],
+              ),
+              Expanded(
+                child: uid == null
+                    ? EmptyState(
+                        glyph: TIGlyph.chat,
+                        title: tr('chat_title'),
+                        hint: tr('chat_guest'),
+                      )
+                    : _loading
+                        ? const Center(child: CircularProgressIndicator())
+                        : _msgs.isEmpty
+                            ? EmptyState(
+                                glyph: TIGlyph.chat,
+                                title: tr('chat_title'),
+                                hint: tr('chat_empty'),
+                              )
+                            : ListView.builder(
+                                controller: _scroll,
+                                padding: const EdgeInsets.fromLTRB(
+                                    T.s16, T.s8, T.s16, T.s8),
+                                itemCount: _msgs.length,
+                                itemBuilder: (_, i) {
+                                  final m = _msgs[i];
+                                  final mine = m.fromId == uid;
+                                  final reacts = _reactions[m.id] ?? const [];
+                                  return Align(
+                                    alignment: mine
+                                        ? Alignment.centerRight
+                                        : Alignment.centerLeft,
+                                    child: GestureDetector(
+                                      onLongPress: () => _messageActions(m),
+                                      onTap: () => _messageActions(m),
+                                      child: Container(
+                                        margin:
+                                            const EdgeInsets.only(bottom: 8),
+                                        padding: const EdgeInsets.symmetric(
+                                            horizontal: 12, vertical: 8),
+                                        constraints: BoxConstraints(
+                                          maxWidth: MediaQuery.of(context)
+                                                  .size
+                                                  .width *
+                                              0.78,
+                                        ),
+                                        decoration: BoxDecoration(
+                                          color: mine
+                                              ? T.fire
+                                              : T.surface,
+                                          borderRadius:
+                                              BorderRadius.circular(16),
+                                          border: Border.all(
+                                              color: T.stroke),
+                                        ),
+                                        child: Column(
+                                          crossAxisAlignment:
+                                              CrossAxisAlignment.start,
+                                          children: [
+                                            if (!mine)
+                                              Text(
+                                                m.fromName,
+                                                style: T.body(11.5,
+                                                    color: T.ember,
+                                                    w: FontWeight.w800),
+                                              ),
+                                            Text(
+                                              m.text,
+                                              style: T.body(15,
+                                                  color: mine
+                                                      ? Colors.white
+                                                      : T.text),
+                                            ),
+                                            Row(
+                                              mainAxisSize: MainAxisSize.min,
+                                              children: [
+                                                Text(
+                                                  relTime(m.at),
+                                                  style: T.body(10.5,
+                                                      color: mine
+                                                          ? Colors.white70
+                                                          : T.faint),
+                                                ),
+                                                if (reacts.isNotEmpty)
+                                                  Text(
+                                                    '  ${reacts.join(' ')}',
+                                                    style: T.body(12),
+                                                  ),
+                                              ],
+                                            ),
+                                          ],
+                                        ),
+                                      ),
+                                    ),
+                                  );
+                                },
+                              ),
+              ),
+              if (_replyTo != null)
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(T.s16, 0, T.s16, 4),
+                  child: Row(
+                    children: [
+                      Expanded(
+                        child: Text(
+                          trf('chat_reply_to', {'t': _replyTo!.text}),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: T.body(12.5, color: T.muted),
+                        ),
+                      ),
+                      IconButton(
+                        icon: const Icon(Icons.close, size: 18, color: T.faint),
+                        onPressed: () => setState(() => _replyTo = null),
+                      ),
+                    ],
+                  ),
+                ),
+              Padding(
+                padding: const EdgeInsets.fromLTRB(T.s16, 4, T.s16, T.s16),
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: TextField(
+                        controller: _ctrl,
+                        style: T.body(15),
+                        textInputAction: TextInputAction.send,
+                        onSubmitted: (_) => _send(),
+                        decoration: InputDecoration(
+                          hintText: tr('chat_hint'),
+                          hintStyle: T.body(14, color: T.faint),
+                          filled: true,
+                          fillColor: T.surface,
+                          contentPadding: const EdgeInsets.symmetric(
+                              horizontal: 14, vertical: 12),
+                          border: OutlineInputBorder(
+                            borderRadius: BorderRadius.circular(16),
+                            borderSide: const BorderSide(color: T.stroke),
+                          ),
+                          enabledBorder: OutlineInputBorder(
+                            borderRadius: BorderRadius.circular(16),
+                            borderSide: const BorderSide(color: T.stroke),
+                          ),
+                          focusedBorder: OutlineInputBorder(
+                            borderRadius: BorderRadius.circular(16),
+                            borderSide: const BorderSide(color: T.fire),
+                          ),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    IconButton(
+                      icon: const TiradIcon(TIGlyph.paperPlane,
+                          size: 24, color: T.ember),
+                      onPressed: _sending ? null : _send,
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/* Общий чат всех призраков — every registered user is in it. */
+class ChatPage extends StatelessWidget {
+  const ChatPage({super.key});
+
+  @override
+  Widget build(BuildContext context) =>
+      _ChatSurface(kind: 'chat', title: tr('chat_general'));
+}
+
+/* Личные сообщения with one ghost. */
+class DmPage extends StatelessWidget {
+  final Friend friend;
+  const DmPage({super.key, required this.friend});
+
+  @override
+  Widget build(BuildContext context) => _ChatSurface(
+        kind: 'msg',
+        peer: friend,
+        title: friend.mode == 'ghost' ? tr('ghost') : friend.name,
+      );
 }
