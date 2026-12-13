@@ -10195,8 +10195,13 @@ class _MapTabState extends State<MapTab> with WidgetsBindingObserver {
           14, 0.38,
           16, 0.5,
         ],
-        iconAllowOverlap: false,
-        iconIgnorePlacement: false,
+        // Owner: «все места в израиле не отображаются на карте» —
+        // every place must be visible, no collision culling. One
+        // GPU layer with overlap allowed is still fast (the old lag
+        // was 24k annotation objects, not the drawing itself);
+        // zoom-scaled icon size keeps low zoom readable.
+        iconAllowOverlap: true,
+        iconIgnorePlacement: true,
         symbolSortKey: ['get', 'prio'],
         iconOpacity: 0.95,
       );
