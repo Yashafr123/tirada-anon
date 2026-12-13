@@ -58,7 +58,7 @@ jobs:
           s = open(p).read()
           s = s.replace('applicationId = "app.tirada.tirada_anon"', 'applicationId = "app.tirada.anon"')
           s = s.replace('versionCode = 1', 'versionCode = 40')
-          s = s.replace('versionName = "1.0"', 'versionName = "2.0.36"')
+          s = s.replace('versionName = "1.0"', 'versionName = "2.0.37"')
           s += '''
 
           android {
@@ -101,6 +101,7 @@ jobs:
               '<uses-permission android:name="android.permission.CAMERA" />',
               '<uses-permission android:name="android.permission.ACTIVITY_RECOGNITION" />',
               '<uses-permission android:name="android.permission.POST_NOTIFICATIONS" />',
+              '<uses-permission android:name="android.permission.RECORD_AUDIO" />',
           ]) + '\n    '
           s = s.replace('<application', perms + '<application', 1)
           open(p, 'w').write(s)

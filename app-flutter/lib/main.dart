@@ -267,6 +267,14 @@ class UiSound {
       for (var i = 0; i < 4; i++) {
         final pl = AudioPlayer();
         try {
+          // v2.0.37 (owner: «когда я перехожу между панелями музыка
+          // выключается»): audioplayers defaults EVERY player to
+          // AndroidAudioFocus.gain, so each UI click stole focus
+          // from Bgm and Android paused the track for good. Clicks
+          // must mix, never take focus.
+          await pl.setAudioContext(AudioContextConfig(
+            focus: AudioContextConfigFocus.mixWithOthers,
+          ).build());
           await pl.setPlayerMode(PlayerMode.lowLatency);
           await pl.setVolume(0.22);
           await pl.setReleaseMode(ReleaseMode.stop);
@@ -367,6 +375,8 @@ class Bgm {
   static final AudioPlayer _player = AudioPlayer();
   static final ValueNotifier<bool> enabled = ValueNotifier<bool>(true);
   static bool _started = false;
+  static bool _foreground = true;
+  static Timer? _watchdog;
 
   static Future<void> init() async {
     try {
@@ -374,6 +384,34 @@ class Bgm {
       enabled.value = prefs.getBool('bgm_enabled') ?? true;
     } catch (_) {}
     if (enabled.value) await _start();
+    // v2.0.37 watchdog: whatever paused the track behind our back
+    // (focus loss to a call/voice note/recorder, OEM battery
+    // killer, player error), an enabled Bgm in the foreground
+    // comes back within seconds instead of staying silent.
+    _watchdog?.cancel();
+    _watchdog = Timer.periodic(const Duration(seconds: 5), (_) {
+      ensurePlaying();
+    });
+  }
+
+  /* Idempotent «music should be audible now» — called by the
+     watchdog, tab switches, lifecycle resume and after voice
+     playback/recording. No-op when disabled or backgrounded. */
+  static Future<void> ensurePlaying() async {
+    if (!enabled.value || !_foreground) return;
+    try {
+      if (!_started) {
+        await _start();
+        return;
+      }
+      final state = _player.state;
+      if (state != PlayerState.playing) {
+        try {
+          await _player.resume();
+        } catch (_) {}
+        if (_player.state != PlayerState.playing) await _start();
+      }
+    } catch (_) {}
   }
 
   static Future<void> _start() async {
@@ -419,14 +457,16 @@ class Bgm {
   }
 
   static void onLifecycle(AppLifecycleState state) {
-    if (!enabled.value || !_started) return;
     if (state == AppLifecycleState.resumed) {
-      _player.resume().catchError((_) {});
+      _foreground = true;
+      ensurePlaying();
     } else if (state == AppLifecycleState.paused ||
         state == AppLifecycleState.hidden ||
         state == AppLifecycleState.detached) {
-      _player.pause().catchError((_) {});
+      _foreground = false;
+      if (_started) _player.pause().catchError((_) {});
     }
+    // inactive (shade, permission dialog, call UI): keep playing.
   }
 }
 
@@ -502,8 +542,33 @@ class LocationService {
       ).listen(
         (pos) {
           myLocationNotifier.value = LatLng(pos.latitude, pos.longitude);
+          // v2.0.37 (owner: «мне нужно знать где находятся на самом
+          // деле призраки»): publish from the stream itself,
+          // throttled — before, writes rode only on the Map tab's
+          // 30 s cycle and the FGS heartbeat, so a signed-in user
+          // who never opened the map (or whose FGS stream died)
+          // never got a profile_locations row at all (live: 2 of
+          // 7 profiles had one).
+          final last = _lastPresenceWriteAt;
+          if (myUidOrNull != null &&
+              !_iAmHidden &&
+              (last == null ||
+                  DateTime.now().difference(last) >
+                      const Duration(seconds: 20))) {
+            syncPresence();
+          }
         },
-        onError: (_) {},
+        onError: (_) {
+          // FGS stream can die (permission/service restrictions);
+          // fall back to a plain foreground stream so real
+          // positions still publish while the app is open.
+          if (_fgsStream) {
+            _fgsStream = false;
+            _stopHeartbeat();
+            _sub = null;
+            _startStream(fgs: false);
+          }
+        },
       );
     } catch (_) {
       _sub = null;
@@ -675,8 +740,23 @@ class LocationService {
         );
         myLocationNotifier.value = LatLng(pos.latitude, pos.longitude);
       } catch (_) {
-        await refreshShareIssue();
-        return;
+        // v2.0.37: a fresh fix can time out indoors; the OS last
+        // known position is still a REAL position (its own
+        // timestamp travels with the row's updated_at on readers'
+        // freshness check only via write time — acceptable vs.
+        // no row at all, and the stream corrects it within
+        // seconds of movement).
+        try {
+          final last = await Geolocator.getLastKnownPosition();
+          if (last == null) {
+            await refreshShareIssue();
+            return;
+          }
+          myLocationNotifier.value = LatLng(last.latitude, last.longitude);
+        } catch (_) {
+          await refreshShareIssue();
+          return;
+        }
       }
       await syncPresence();
     } catch (_) {}
@@ -827,6 +907,9 @@ class LocationService {
          service); guests get the plain foreground-only stream. */
       _startStream(fgs: myUidOrNull != null);
       _starting = false;
+      // v2.0.37: first fix lands in the DB at once, not whenever
+      // the map cycle happens to run.
+      if (myUidOrNull != null) syncPresence();
     } catch (_) {
       _starting = false;
     }
@@ -3583,6 +3666,8 @@ const Map<String, (String, String, String)> kStr = {
   'similar_places': ('Похожие места', 'מקומות דומים', 'Similar places'),
   'online_now': ('Сейчас в сети', 'מחובר עכשיו', 'Online now'),
   'seen_recently': ('Был(а) недавно', 'נראה לאחרונה', 'Seen recently'),
+  'loc_unknown': ('Местоположение неизвестно', 'המיקום לא ידוע', 'Location unknown'),
+  'loc_updated': ('Местоположение обновлено: {t}', 'המיקום עודכן: {t}', 'Location updated: {t}'),
   'seen_today_at': (
     'Был(а) в сети сегодня в {t}',
     'נראה לאחרונה היום בשעה {t}',
@@ -6834,6 +6919,9 @@ class Friend {
   final bool online;
   final DateTime? lastSeen;
   final double? lat, lng;
+  // v2.0.37: when the REAL position was last published; null =
+  // location unknown (never published / permission off).
+  final DateTime? locUpdatedAt;
   const Friend({
     required this.id,
     required this.name,
@@ -6845,7 +6933,22 @@ class Friend {
     this.lastSeen,
     this.lat,
     this.lng,
+    this.locUpdatedAt,
   });
+
+  Friend withLocation(double la, double ln, DateTime? upd) => Friend(
+        id: id,
+        name: name,
+        avatar: avatar,
+        avatarUrl: avatarUrl,
+        mode: mode,
+        cityId: cityId,
+        online: online,
+        lastSeen: lastSeen,
+        lat: la,
+        lng: ln,
+        locUpdatedAt: upd,
+      );
 }
 
 class HomePage extends StatefulWidget {
@@ -7229,10 +7332,30 @@ class _HomePageState extends State<HomePage>
           .select('id, name, avatar, avatar_url, online, mode, city, last_seen')
           .neq('id', uid)
           .limit(500);
+      // v2.0.37: join REAL locations so the list/profile can say
+      // where each ghost actually is (or honestly: unknown).
+      final locById = <String, (double, double, DateTime?)>{};
+      try {
+        final locs = await supa
+            .from('profile_locations')
+            .select('user_id, lat, lng, updated_at')
+            .limit(1000);
+        for (final l in locs as List) {
+          locById[l['user_id'] as String] = (
+            (l['lat'] as num).toDouble(),
+            (l['lng'] as num).toDouble(),
+            DateTime.tryParse((l['updated_at'] ?? '').toString()),
+          );
+        }
+      } catch (_) {}
       if (!mounted) return;
       final list = <Friend>[
         for (final p in profs as List)
-          friendFromProfile(Map<String, dynamic>.from(p as Map)),
+          () {
+            final f = friendFromProfile(Map<String, dynamic>.from(p as Map));
+            final loc = locById[f.id];
+            return loc == null ? f : f.withLocation(loc.$1, loc.$2, loc.$3);
+          }(),
       ]..sort((a, b) {
           if (a.online != b.online) return a.online ? -1 : 1;
           return a.name.toLowerCase().compareTo(b.name.toLowerCase());
@@ -8034,6 +8157,8 @@ class _HomePageState extends State<HomePage>
      the friends tab's ping refresh + seen-marking. */
   void _selectTab(int idx) {
     setState(() => _tab = idx);
+    // v2.0.37: panel switches must never silence the track.
+    Bgm.ensurePlaying();
     // First time the Map tab is opened: re-run the location flow
     // (the permission may have been granted in Settings meanwhile).
     if (idx == 0 && !_mapTabOpened) {
@@ -10859,7 +10984,7 @@ class _MapTabState extends State<MapTab> with WidgetsBindingObserver {
           .from('profile_locations')
           .select('user_id, lat, lng, updated_at')
           .limit(1000);
-      final locMap = <String, (double, double, bool)>{};
+      final locMap = <String, (double, double, bool, DateTime?)>{};
       for (final l in locs as List) {
         final upd = DateTime.tryParse((l['updated_at'] ?? '').toString());
         final fresh = upd != null &&
@@ -10868,6 +10993,7 @@ class _MapTabState extends State<MapTab> with WidgetsBindingObserver {
           (l['lat'] as num).toDouble(),
           (l['lng'] as num).toDouble(),
           fresh,
+          upd,
         );
       }
       // v2.0.36: batch-remove previous markers in ONE call (was a
@@ -10884,35 +11010,14 @@ class _MapTabState extends State<MapTab> with WidgetsBindingObserver {
       final optFriends = <Friend>[];
       for (final p in profs as List) {
         final id = p['id'] as String;
-        var loc = locMap[id];
-        if (loc == null) {
-          // v2.0.36 (owner: «я никого не вижу из призраков, мне на
-          // карте нужны все все»): live check showed only 2 of 7
-          // profiles have a location row at all — the rest never
-          // granted GPS or never opened the map, so they simply did
-          // not exist on anyone's map. Now EVERY registered ghost
-          // stands on the map: no GPS row → their profile city's
-          // centre with a small deterministic offset (so ghosts do
-          // not stack into one dot), grey ring, offline. The moment
-          // a real location row lands, the real position wins.
-          City? home;
-          for (final c in widget.cities) {
-            if (c.id == (p['city'] as String? ?? 'karmiel')) {
-              home = c;
-              break;
-            }
-          }
-          home ??= widget.city ??
-              (widget.cities.isNotEmpty ? widget.cities.first : null);
-          if (home == null) continue;
-          var h = 0;
-          for (final ch in id.codeUnits) {
-            h = (h * 31 + ch) & 0x7fffffff;
-          }
-          final dLat = ((h % 1000) / 1000 - 0.5) * 0.014;
-          final dLng = (((h ~/ 1000) % 1000) / 1000 - 0.5) * 0.016;
-          loc = (home.lat + dLat, home.lng + dLng, false);
-        }
+        final loc = locMap[id];
+        // v2.0.37 (owner: «призраки на карте не в своих
+        // местоположениях, мне нужно знать где находятся на самом
+        // деле»): NO fake city-centre points. A ghost stands on
+        // the map ONLY at his real published position; without
+        // one he is not placed at all and the friends list /
+        // profile honestly says «Местоположение неизвестно».
+        if (loc == null) continue;
         final mode = p['mode'] as String?;
         // v2.0.35: nobody is filtered out — «Невидимка» renders as
         // a masked ghost like ghost mode (name/avatar hidden).
@@ -10937,6 +11042,7 @@ class _MapTabState extends State<MapTab> with WidgetsBindingObserver {
           lastSeen: pLastSeen,
           lat: loc.$1,
           lng: loc.$2,
+          locUpdatedAt: loc.$4,
         );
         // v2.0.35: a ghost newly standing near me → notification.
         _maybeNotifyNearby(friend);
@@ -15493,15 +15599,37 @@ String _fmtDM(DateTime t) {
   return (trf('seen_date_at', {'d': _fmtDM(ls), 't': hm}), false);
 }
 
+/* v2.0.37 (owner: «мне нужно знать где находятся на самом деле
+   призраки»): the honest location line — real position freshness
+   («обновлено 5 мин назад» / date+time), or «Местоположение
+   неизвестно» when the user never published one. No fake city
+   points anywhere any more. */
+String locationLine(Friend f) {
+  final upd = f.locUpdatedAt;
+  if (f.lat == null || upd == null) return tr('loc_unknown');
+  final local = upd.toLocal();
+  final age = DateTime.now().difference(upd);
+  final when = age < const Duration(hours: 24)
+      ? relTime(upd)
+      : '${_fmtDM(local)} ${_fmtHM(local)}';
+  return trf('loc_updated', {'t': when});
+}
+
 Widget presenceLabel(Friend f, {bool plain = false}) {
   final line = presenceLine(f);
-  if (line == null) return const SizedBox.shrink();
-  if (plain) {
-    return Text(line.$1,
-        style: TextStyle(color: line.$2 ? kGreen : kMuted));
-  }
-  return Text(line.$1,
-      style: T.body(12, color: line.$2 ? T.online : T.faint));
+  final loc = Text(locationLine(f),
+      style: plain
+          ? const TextStyle(color: kMuted, fontSize: 12)
+          : T.body(12, color: T.faint));
+  if (line == null) return loc;
+  final pres = plain
+      ? Text(line.$1, style: TextStyle(color: line.$2 ? kGreen : kMuted))
+      : Text(line.$1, style: T.body(12, color: line.$2 ? T.online : T.faint));
+  return Column(
+    crossAxisAlignment: CrossAxisAlignment.start,
+    mainAxisSize: MainAxisSize.min,
+    children: [pres, loc],
+  );
 }
 
 Friend friendFromProfile(Map<String, dynamic> p) {
@@ -18908,6 +19036,13 @@ class _ChatSurfaceState extends State<_ChatSurface> {
     _load();
     _loadPeople();
     _ctrl.addListener(_onInputChanged);
+    // v2.0.37: voice playback mixes with Bgm instead of stealing
+    // audio focus and pausing the track (see UiSound).
+    _voicePlayer
+        .setAudioContext(AudioContextConfig(
+          focus: AudioContextConfigFocus.mixWithOthers,
+        ).build())
+        .catchError((_) {});
     _timer = Timer.periodic(const Duration(seconds: 12), (_) => _load());
   }
 
@@ -19247,6 +19382,8 @@ class _ChatSurfaceState extends State<_ChatSurface> {
     });
     try {
       final path = await _recorder.stop();
+      // Recording grabs the audio session; bring the track back.
+      Bgm.ensurePlaying();
       if (path == null) throw StateError('no recording');
       final bytes = await File(path).readAsBytes();
       final remote =
@@ -19282,6 +19419,7 @@ class _ChatSurfaceState extends State<_ChatSurface> {
         if (mounted && _playingVoiceId == m.id) {
           setState(() => _playingVoiceId = null);
         }
+        Bgm.ensurePlaying();
       }).catchError((_) {});
       await _voicePlayer.play(UrlSource(url));
     } catch (_) {
