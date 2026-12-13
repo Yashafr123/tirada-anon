@@ -267,15 +267,28 @@ Deno.serve(async (req) => {
     const sender = await senderProfile(caller);
     if (!sender) return Response.json({ sent: 0, note: "no sender profile" });
     const title = displayName(sender);
-    // v4 (2.0.28): kind 'invite' carries a place — «Приглашает тебя в …».
-    const body = ping.kind === "sticker"
-      ? "Прислал тебе стикер"
-      : ping.kind === "invite"
-        ? `Приглашает тебя в «${String(ping.place_name ?? "").slice(0, 80)}»`
-        : "Прислал тебе привет";
+    // v6 (2.0.35): every ping kind composes its own push text and
+    // notification type — chat, DMs, reactions, all invite kinds,
+    // answers, follows, system. Payload text rides in place_name.
+    const txt = String(ping.place_name ?? "").slice(0, 160);
+    const byKind: Record<string, [string, string]> = {
+      sticker: ["Прислал тебе стикер", "friends"],
+      invite: [`Приглашает тебя в «${txt.slice(0, 80)}»`, "invite"],
+      invite_route: [`Приглашает тебя в маршрут на вечер`, "invite"],
+      invite_friend: ["Приглашает тебя в друзья", "invite"],
+      invite_accepted: [`Принял твоё приглашение: ${txt}`, "invite_answer"],
+      invite_declined: [`Отклонил твоё приглашение: ${txt}`, "invite_answer"],
+      msg: [txt || "Новое сообщение", "msg"],
+      chat: [`в общем чате: ${txt}`, "chat"],
+      react: [`Поставил ${txt} на твоё сообщение`, "react"],
+      follow: ["Подписался на тебя", "follow"],
+      system: [txt, "system"],
+    };
+    const [body, type] = byKind[String(ping.kind)] ??
+      ["Прислал тебе привет", "friends"];
     const targets = await targetsForUsers([String(ping.to_id)]);
-    return deliver(sa, targets, title, body, "ping",
-      { ping_id: pingId, from_id: caller });
+    return deliver(sa, targets, title, body, type,
+      { ping_id: pingId, from_id: caller, kind: String(ping.kind) });
   }
 
   if (event === "checkin_photo" || event === "checkin") {
