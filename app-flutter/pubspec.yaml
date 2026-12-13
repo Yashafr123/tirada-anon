@@ -1,7 +1,7 @@
 name: tirada_anon
 description: TiradA anon — ghost city quest. Native app.
 publish_to: 'none'
-version: 2.0.35+39
+version: 2.0.36+40
 
 environment:
   sdk: '>=3.3.0 <4.0.0'
@@ -23,6 +23,7 @@ dependencies:
   flutter_local_notifications: ^18.0.1
   geolocator: ^14.0.2
   audioplayers: ^6.1.0
+  record: ^6.0.0
 
 dev_dependencies:
   flutter_launcher_icons: ^0.14.3

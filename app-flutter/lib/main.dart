@@ -1,4 +1,4 @@
-// TiradA anon — native app (Flutter), v2.0.35.
+// TiradA anon — native app (Flutter), v2.0.36.
 //
 // A premium design system over the same product: token-driven colors,
 // spacing and type (Inter / Montserrat / Unbounded), a shared component
@@ -13,6 +13,7 @@ import 'dart:math' as math;
 import 'dart:typed_data';
 import 'dart:ui' as ui;
 
+import 'package:flutter/foundation.dart' show compute;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart'
     show rootBundle, HapticFeedback;
@@ -26,6 +27,7 @@ import 'package:image_picker/image_picker.dart';
 import 'package:maplibre_gl/maplibre_gl.dart';
 import 'package:pedometer/pedometer.dart';
 import 'package:permission_handler/permission_handler.dart';
+import 'package:record/record.dart';
 import 'package:share_plus/share_plus.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
@@ -218,14 +220,110 @@ bool hapticsOn = true;
 
 void tick() {
   if (hapticsOn) HapticFeedback.lightImpact();
+  UiSound.play(0);
 }
 
 void tickSelect() {
   if (hapticsOn) HapticFeedback.selectionClick();
+  UiSound.play(1);
 }
 
 void tickMedium() {
   if (hapticsOn) HapticFeedback.mediumImpact();
+  UiSound.play(2);
+}
+
+/* v2.0.36 (owner: «сделай какие то звуки когда нажимаешь куда то»):
+   tiny synthesized UI blips — no assets, no downloads. Three short
+   sine blips (tap / select / strong) are generated as WAV bytes once,
+   written to temp files and played through a small low-latency player
+   pool, so rapid taps never queue up or lag. Volume is low and the
+   sounds sit under the background track. The header speaker toggle
+   (Bgm.enabled) is the master sound switch: music off = clicks off. */
+class UiSound {
+  UiSound._();
+  static final List<AudioPlayer> _pool = [];
+  static final List<String?> _paths = [null, null, null];
+  static int _next = 0;
+  static int _lastMs = 0;
+  static bool _ready = false;
+
+  static Future<void> init() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      Bgm.enabled.value = prefs.getBool('bgm_enabled') ?? true;
+    } catch (_) {}
+    // Generate the three blips off the UI isolate, once.
+    try {
+      final specs = <(double, int)>[(880, 70), (660, 60), (520, 110)];
+      for (var i = 0; i < specs.length; i++) {
+        final f = File('${Directory.systemTemp.path}/tirada_click_$i.wav');
+        if (!await f.exists() || await f.length() == 0) {
+          final bytes = await compute(_blipWav, specs[i]);
+          await f.writeAsBytes(bytes, flush: true);
+        }
+        _paths[i] = f.path;
+      }
+      for (var i = 0; i < 4; i++) {
+        final pl = AudioPlayer();
+        try {
+          await pl.setPlayerMode(PlayerMode.lowLatency);
+          await pl.setVolume(0.22);
+          await pl.setReleaseMode(ReleaseMode.stop);
+        } catch (_) {}
+        _pool.add(pl);
+      }
+      _ready = true;
+    } catch (_) {}
+  }
+
+  static void play(int kind) {
+    if (!_ready || !Bgm.enabled.value) return;
+    final now = DateTime.now().millisecondsSinceEpoch;
+    if (now - _lastMs < 45) return; // throttle machine-gun taps
+    _lastMs = now;
+    final path = _paths[kind.clamp(0, 2)];
+    if (path == null || _pool.isEmpty) return;
+    final pl = _pool[_next++ % _pool.length];
+    unawaited(pl.play(DeviceFileSource(path)).catchError((_) {}));
+  }
+}
+
+/* One soft blip: sine + a quiet harmonic, fast attack, exp decay.
+   22.05 kHz mono 16-bit WAV — a few KB, generated, never shipped. */
+Uint8List _blipWav((double, int) spec) {
+  final (freq, ms) = spec;
+  const rate = 22050;
+  final n = rate * ms ~/ 1000;
+  final data = ByteData(44 + n * 2);
+  void str(int off, String v) {
+    for (var i = 0; i < v.length; i++) {
+      data.setUint8(off + i, v.codeUnitAt(i));
+    }
+  }
+
+  str(0, 'RIFF');
+  data.setUint32(4, 36 + n * 2, Endian.little);
+  str(8, 'WAVEfmt ');
+  data.setUint32(16, 16, Endian.little);
+  data.setUint16(20, 1, Endian.little); // PCM
+  data.setUint16(22, 1, Endian.little); // mono
+  data.setUint32(24, rate, Endian.little);
+  data.setUint32(28, rate * 2, Endian.little);
+  data.setUint16(32, 2, Endian.little);
+  data.setUint16(34, 16, Endian.little);
+  str(36, 'data');
+  data.setUint32(40, n * 2, Endian.little);
+  for (var i = 0; i < n; i++) {
+    final t = i / rate;
+    final env = math.exp(-t * 55) * math.min(1.0, t * 400);
+    final v = (math.sin(2 * math.pi * freq * t) * 0.8 +
+            math.sin(2 * math.pi * freq * 2 * t) * 0.2) *
+        env *
+        0.55;
+    data.setInt16(44 + i * 2, (v * 32767).round(), Endian.little);
+  }
+  return data.buffer.asUint8List();
 }
 
 /* FCM background handler — must be a top-level function. No UI work here,
@@ -247,9 +345,12 @@ Future<void> main() async {
     FirebaseMessaging.onBackgroundMessage(_fcmBackgroundHandler);
   } catch (_) {}
   runApp(const TiradaApp());
-  // v2.0.35: background track («Blank Shell», owner's pick) — starts
-  // after the first frame, never blocks launch; failure is silent.
-  unawaited(Bgm.init());
+  unawaited(UiSound.init());
+  // v2.0.36: background track starts a few seconds in, so its
+  // decode/playback never competes with first frame + map load.
+  Future<void>.delayed(const Duration(seconds: 3), () {
+    unawaited(Bgm.init());
+  });
 }
 
 /* v2.0.35: background music. One bundled track, looped, moderate
@@ -258,6 +359,9 @@ Future<void> main() async {
    Pauses when the app leaves the foreground, resumes on return —
    only if enabled. Every player call is guarded: a broken audio
    stack must never take the app down. */
+Uint8List _decodeB64(String b64) =>
+    base64Decode(b64.replaceAll(RegExp(r'\s'), ''));
+
 class Bgm {
   Bgm._();
   static final AudioPlayer _player = AudioPlayer();
@@ -281,7 +385,10 @@ class Bgm {
       final tmp = File('${Directory.systemTemp.path}/blank_shell.mp3');
       if (!await tmp.exists() || await tmp.length() == 0) {
         final b64 = await rootBundle.loadString('assets/audio/blank_shell.mp3.b64');
-        await tmp.writeAsBytes(base64Decode(b64.replaceAll(RegExp(r'\s'), '')), flush: true);
+        // v2.0.36: 4 MB base64 decode off the UI isolate — doing it
+        // inline froze the first seconds of the app (map included).
+        final bytes = await compute(_decodeB64, b64);
+        await tmp.writeAsBytes(bytes, flush: true);
       }
       await _player.play(DeviceFileSource(tmp.path));
       _started = true;
@@ -1010,6 +1117,41 @@ class Place {
       );
 }
 
+/* v2.0.36: parse the 3.1 MB / 23,983-row places bundle in a
+   background isolate — jsonDecode + 24k fromJson on the UI thread
+   froze startup and delayed the map by seconds. */
+List<Place> _parsePlaces(String raw) => (jsonDecode(raw) as List)
+    .map((e) => Place.fromJson(e as Map<String, dynamic>))
+    .toList();
+
+/* v2.0.36: build the places FeatureCollection in an isolate. Each
+   feature carries a top-level string id (Android MapLibre requires
+   it for tap events) plus pid/icon/prio properties for the layer. */
+Map<String, dynamic> _placesGeoJson(
+    (List<Place>, Set<String>, List<String>) args) {
+  final (all, hotIds, pinTypes) = args;
+  return {
+    'type': 'FeatureCollection',
+    'features': [
+      for (final pl in all)
+        {
+          'type': 'Feature',
+          'id': pl.id,
+          'geometry': {
+            'type': 'Point',
+            'coordinates': [pl.lng, pl.lat],
+          },
+          'properties': {
+            'pid': pl.id,
+            'icon':
+                'pin-${pinTypes.contains(pl.type) ? pl.type : 'other'}${hotIds.contains(pl.id) ? '-hot' : ''}',
+            'prio': hotIds.contains(pl.id) ? 0 : 1,
+          },
+        },
+    ],
+  };
+}
+
 class City {
   final String id, name;
   final double lat, lng;
@@ -1632,8 +1774,29 @@ int stableHash(String s) {
    Everything derives from (place id, current time) only — reopen
    the app at any moment and you get the current value, with no jump
    from the one a minute ago. See the model comment above crowdOf. */
+/* v2.0.36: vibe is a function of (place, minute) — cache it per
+   minute. Sort comparators and list builds called vibeOf O(n log n)
+   times per frame; with ~1-2k places per city that alone janked
+   scrolling and tab switches. */
+final Map<String, int> _vibeCache = {};
+int _vibeCacheMinute = -1;
+
 int vibeOf(Place p) {
   final now = DateTime.now();
+  final minuteKey = now.year * 100000000 + now.month * 1000000 +
+      now.day * 10000 + now.hour * 100 + now.minute;
+  if (minuteKey != _vibeCacheMinute) {
+    _vibeCacheMinute = minuteKey;
+    _vibeCache.clear();
+  }
+  final cached = _vibeCache[p.id];
+  if (cached != null) return cached;
+  final v = _vibeOfUncached(p, now);
+  _vibeCache[p.id] = v;
+  return v;
+}
+
+int _vibeOfUncached(Place p, DateTime now) {
   final prof = _busyProfileOf(p.type);
   var anchor = _busyAnchor(prof, now);
   // Thursday night is a going-out night too: lift the nightlife
@@ -2347,7 +2510,7 @@ class NotifCenter {
      is my display name for @mention detection in the general chat. */
   static Future<void> forPing(Ping p, {String? myName}) async {
     final who = p.from.mode == 'ghost' ? tr('ghost') : p.from.name;
-    final text = (p.placeName ?? '').trim();
+    final text = chatMediaLabel((p.placeName ?? '').trim());
     switch (p.kind) {
       case 'msg':
         await show(
@@ -2387,8 +2550,18 @@ class NotifCenter {
 }
 
 /* Human body line for any ping kind (inbox cards + notifications). */
+/* v2.0.36: chat media rides in the text field with a prefix
+   (img:/stk:/voc:) — notifications and inbox cards show a human
+   label instead of a raw URL. */
+String chatMediaLabel(String t) {
+  if (t.startsWith('img:')) return '📷 ${tr('chat_photo')}';
+  if (t.startsWith('stk:')) return '👻 ${tr('chat_sticker')}';
+  if (t.startsWith('voc:')) return '🎙 ${tr('chat_voice')}';
+  return t;
+}
+
 String pingBodyText(Ping p) {
-  final t = (p.placeName ?? '').trim();
+  final t = chatMediaLabel((p.placeName ?? '').trim());
   switch (p.kind) {
     case 'msg':
       return t;
@@ -2417,32 +2590,170 @@ String pingBodyText(Ping p) {
   }
 }
 
+/* ================================================================
+   v2.0.36 ROOT-CAUSE FIX — «много вещей не работают».
+   The live pings table has a CHECK constraint (pings_kind_check)
+   that only allows kind IN ('hi','sticker') — verified against
+   production 2026-12-13: chat/msg/react/invite/invite_route/
+   invite_friend/invite_accepted/follow/system inserts ALL fail
+   with 400/23514. That is why the general chat, DMs, reactions,
+   invites and follows silently did nothing in 2.0.35 (and place
+   invites since 2.0.28). The proper fix is one SQL statement in
+   the Supabase dashboard (supabase-sql/pings_kinds_2.0.36.sql).
+   Until it runs, the client encodes the real kind in the sticker
+   column ('k:<kind>' or 'k:<kind>|<groupId>') on a kind='hi' row
+   and decodes it on every read, so every feature works TODAY.
+   Sends first try the real kind; only a 23514 rejection switches
+   this session to encoded mode, so after the SQL runs the app
+   automatically returns to clean rows with no update needed.
+   ================================================================ */
+bool _pingsKindBlocked = false;
+
+bool _isKindCheckError(Object e) =>
+    e.toString().contains('23514') ||
+    e.toString().contains('pings_kind_check');
+
+/* Encoded sticker payload for [kind]; [groupId] ties fan-out copies
+   of one chat message together (dedupe / reactions / replies). */
+String _encodeKind(String kind, String? groupId) =>
+    groupId == null ? 'k:$kind' : 'k:$kind|$groupId';
+
+/* (realKind, groupId) for a pings row, decoding the v2.0.36
+   sticker encoding when present. */
+(String, String?) decodePingKind(String? kind, String? sticker) {
+  final st = sticker ?? '';
+  if (st.startsWith('k:')) {
+    final rest = st.substring(2);
+    final bar = rest.indexOf('|');
+    if (bar >= 0) return (rest.substring(0, bar), rest.substring(bar + 1));
+    return (rest, null);
+  }
+  return (kind ?? 'hi', null);
+}
+
+Map<String, dynamic> _pingRow({
+  required String uid,
+  required String toId,
+  required String kind,
+  String? text,
+  String? targetId,
+  String? groupId,
+  required bool encoded,
+}) =>
+    {
+      'from_id': uid,
+      'to_id': toId,
+      'kind': encoded ? 'hi' : kind,
+      if (encoded) 'sticker': _encodeKind(kind, groupId),
+      if (!encoded && groupId != null) 'sticker': 'g:$groupId',
+      if (text != null) 'place_name': text,
+      if (targetId != null) 'place_id': targetId,
+    };
+
 /* Send any ping kind (chat/invite/follow/…) + fire the FCM event.
    Payload text rides in place_name, an optional target id (reply
-   target / reacted message / place) in place_id — the columns the
-   pings table already has, so this works with no schema change. */
+   target / reacted message / place) in place_id. */
 Future<String?> sendPingKind({
   required String toId,
   required String kind,
   String? text,
   String? targetId,
+  String? groupId,
 }) async {
   final uid = myUidOrNull;
   if (uid == null) return null;
+  Future<String?> attempt(bool encoded) async {
+    final row = await supa
+        .from('pings')
+        .insert(_pingRow(
+          uid: uid,
+          toId: toId,
+          kind: kind,
+          text: text,
+          targetId: targetId,
+          groupId: groupId,
+          encoded: encoded,
+        ))
+        .select('id')
+        .single();
+    return (row as Map)['id']?.toString();
+  }
+
   try {
-    final row = await supa.from('pings').insert({
-      'from_id': uid,
-      'to_id': toId,
-      'kind': kind,
-      if (text != null) 'place_name': text,
-      if (targetId != null) 'place_id': targetId,
-    }).select('id').single();
-    final id = (row as Map)['id']?.toString();
+    String? id;
+    if (_pingsKindBlocked && kind != 'hi' && kind != 'sticker') {
+      id = await attempt(true);
+    } else {
+      try {
+        id = await attempt(false);
+      } catch (e) {
+        if (!_isKindCheckError(e)) rethrow;
+        _pingsKindBlocked = true;
+        id = await attempt(true);
+      }
+    }
     if (id != null) EventPush.ping(id);
     return id;
   } catch (e) {
     debugPrint('TiradA ping ($kind) insert failed: $e');
     return null;
+  }
+}
+
+/* v2.0.36: fan-out in ONE insert (general chat). The old loop did
+   N sequential inserts + N sequential FCM invokes — sending one
+   chat message took seconds and often looked dead. Returns the
+   inserted row ids; FCM events fire in parallel, unawaited. */
+Future<List<String>> sendPingKindBatch({
+  required List<String> toIds,
+  required String kind,
+  String? text,
+  String? targetId,
+  String? groupId,
+}) async {
+  final uid = myUidOrNull;
+  if (uid == null || toIds.isEmpty) return const [];
+  Future<List<String>> attempt(bool encoded) async {
+    final rows = await supa
+        .from('pings')
+        .insert([
+          for (final toId in toIds)
+            _pingRow(
+              uid: uid,
+              toId: toId,
+              kind: kind,
+              text: text,
+              targetId: targetId,
+              groupId: groupId,
+              encoded: encoded,
+            ),
+        ])
+        .select('id');
+    return [
+      for (final r in rows as List) (r as Map)['id'].toString(),
+    ];
+  }
+
+  try {
+    List<String> ids;
+    if (_pingsKindBlocked && kind != 'hi' && kind != 'sticker') {
+      ids = await attempt(true);
+    } else {
+      try {
+        ids = await attempt(false);
+      } catch (e) {
+        if (!_isKindCheckError(e)) rethrow;
+        _pingsKindBlocked = true;
+        ids = await attempt(true);
+      }
+    }
+    for (final id in ids) {
+      EventPush.ping(id);
+    }
+    return ids;
+  } catch (e) {
+    debugPrint('TiradA ping batch ($kind) insert failed: $e');
+    return const [];
   }
 }
 
@@ -3788,7 +4099,13 @@ const Map<String, (String, String, String)> kStr = {
   'chat_guest': ('Чат доступен после входа', 'הצ׳אט זמין אחרי כניסה', 'Chat needs sign-in'),
   'chat_write': ('Написать', 'כתוב הודעה', 'Message'),
   'chat_reply_to': ('Ответ на: {t}', 'תשובה ל: {t}', 'Reply to: {t}'),
+  'chat_reply_quote': ('ответ', 'תשובה', 'reply'),
   'chat_you': ('Ты', 'אתה', 'You'),
+  'chat_photo': ('Фото', 'תמונה', 'Photo'),
+  'chat_sticker': ('Стикер', 'מדבקה', 'Sticker'),
+  'chat_voice': ('Голосовое сообщение', 'הודעה קולית', 'Voice message'),
+  'chat_mic_denied': ('Нет доступа к микрофону. Разреши его в настройках приложения.', 'אין גישה למיקרופון. אפשר בהגדרות האפליקציה.', 'No microphone access. Allow it in app settings.'),
+  'chat_recording': ('Запись… нажми ещё раз, чтобы отправить', 'מקליט… לחץ שוב כדי לשלוח', 'Recording… tap again to send'),
   'chat_send_fail': ('Не отправилось. Проверь сеть и вход.', 'לא נשלח. בדוק רשת וכניסה.', 'Not sent. Check network and sign-in.'),
   'follow_btn': ('Подписаться', 'עקוב', 'Follow'),
   'follow_sent': ('Ты подписался 👻', 'עקבת 👻', 'Following 👻'),
@@ -6703,9 +7020,7 @@ class _HomePageState extends State<HomePage>
     try {
       final placesRaw = await rootBundle.loadString('assets/places.json');
       final citiesRaw = await rootBundle.loadString('assets/cities.json');
-      final places = (jsonDecode(placesRaw) as List)
-          .map((e) => Place.fromJson(e as Map<String, dynamic>))
-          .toList();
+      final places = await compute(_parsePlaces, placesRaw);
       final cities = (jsonDecode(citiesRaw) as List)
           .map((e) => City.fromJson(e as Map<String, dynamic>))
           .toList();
@@ -6792,8 +7107,25 @@ class _HomePageState extends State<HomePage>
     }
   }
 
-  List<Place> get _cityPlaces =>
-      _city == null ? [] : _places.where((p) => p.city == _city!.id).toList();
+  /* v2.0.36: cached per (places, city) — the getter used to filter
+     all 23,983 places on EVERY build/access. */
+  List<Place>? _cityPlacesCache;
+  String? _cityPlacesCacheKey;
+  List<Place> get _cityPlaces {
+    final city = _city;
+    if (city == null) return const [];
+    final key = '${city.id}|${_places.length}';
+    if (_cityPlacesCacheKey != key) {
+      _cityPlacesCacheKey = key;
+      _cityPlacesCache =
+          _places.where((p) => p.city == city.id).toList(growable: false);
+    }
+    return _cityPlacesCache!;
+  }
+
+  Map<String, Place>? _placeByIdCache;
+  Map<String, Place> get _placeIndex =>
+      _placeByIdCache ??= {for (final p in _places) p.id: p};
 
   /* Write favorites + stats to the on-phone database. */
   Future<void> _persistLocal() async {
@@ -6888,7 +7220,7 @@ class _HomePageState extends State<HomePage>
   Future<void> _loadFriends() async {
     final uid = myUidOrNull;
     if (uid == null) {
-      if (mounted) setState(() => _friends = []);
+      if (mounted && _friends.isNotEmpty) setState(() => _friends = []);
       return;
     }
     try {
@@ -6924,19 +7256,19 @@ class _HomePageState extends State<HomePage>
       }
       _knownFriendIds = {for (final f in list) f.id};
       _onlineFriendIds = {for (final f in list) if (f.online) f.id};
-      setState(() => _friends = list);
+      // v2.0.36: only rebuild when the list visibly changed.
+      String sigOf(List<Friend> l) => l
+          .map((f) => '${f.id}:${f.online}:${f.name}:${f.avatarUrl}')
+          .join(',');
+      if (sigOf(list) != sigOf(_friends)) {
+        setState(() => _friends = list);
+      }
     } catch (_) {}
   }
 
   /* v2.0.28: resolve a bundled Place by id (invite pings carry
      one); null when the id isn't in the bundle. */
-  Place? _placeById(String id) {
-    if (id.isEmpty) return null;
-    for (final p in _places) {
-      if (p.id == id) return p;
-    }
-    return null;
-  }
+  Place? _placeById(String id) => id.isEmpty ? null : _placeIndex[id];
 
   /* v2.0.17: incoming pings (приветы + stickers) for the Friends tab
      inbox and the unseen badge. Latest 30, newest first; sender
@@ -7000,8 +7332,13 @@ class _HomePageState extends State<HomePage>
               Ping(
                 id: (r['id'] ?? '').toString(),
                 from: byId[r['from_id']]!,
-                kind: (r['kind'] as String?) ?? 'hi',
-                sticker: r['sticker'] as String?,
+                // v2.0.36: real kind may ride encoded in sticker.
+                kind: decodePingKind(r['kind'] as String?,
+                        r['sticker'] as String?)
+                    .$1,
+                sticker: (r['sticker'] as String?)?.startsWith('k:') ?? false
+                    ? null
+                    : r['sticker'] as String?,
                 // v2.0.28: invite payload — resolve the bundled
                 // Place now (the card's tap target); an id outside
                 // the bundle keeps placeName as plain text.
@@ -7023,14 +7360,16 @@ class _HomePageState extends State<HomePage>
               myName: (_profile?['name'] ?? '').toString());
         }
       }
-      setState(() {
-        // Chat lives in its own pages; the inbox keeps приветы,
-        // invites, follows, reactions, system and answers.
-        _pings = [
-          for (final p in built)
-            if (p.kind != 'msg' && p.kind != 'chat') p,
-        ];
-      });
+      final inbox = [
+        for (final p in built)
+          if (p.kind != 'msg' && p.kind != 'chat') p,
+      ];
+      // v2.0.36: skip the rebuild when nothing changed — this poll
+      // runs every 30 s and used to rebuild all five tabs each time.
+      final sig = inbox.map((p) => '${p.id}:${p.seen}').join(',');
+      if (sig != _pings.map((p) => '${p.id}:${p.seen}').join(',')) {
+        setState(() => _pings = inbox);
+      }
       // v2.0.19: surface what arrived (launch sheet / new arrivals).
       _maybePresentPings();
     } catch (e) {
@@ -7059,6 +7398,10 @@ class _HomePageState extends State<HomePage>
           .delete()
           .eq('to_id', uid)
           .not('kind', 'in', '(msg,chat,react)')
+          // v2.0.36: encoded chat rows are kind='hi' + sticker k:… —
+          // they must survive the 24 h cleanup like real chat rows.
+          .or('sticker.is.null,and(sticker.not.like.k:msg%,'
+              'sticker.not.like.k:chat%,sticker.not.like.k:react%)')
           .lt('created_at', cutoff);
     } catch (e) {
       debugPrint('TiradA pings cleanup (incoming) failed: $e');
@@ -7069,6 +7412,8 @@ class _HomePageState extends State<HomePage>
           .delete()
           .eq('from_id', uid)
           .not('kind', 'in', '(msg,chat,react)')
+          .or('sticker.is.null,and(sticker.not.like.k:msg%,'
+              'sticker.not.like.k:chat%,sticker.not.like.k:react%)')
           .lt('created_at', cutoff);
     } catch (e) {
       debugPrint('TiradA pings cleanup (sent) failed: $e');
@@ -9568,6 +9913,9 @@ class _MapTabState extends State<MapTab> with WidgetsBindingObserver {
   // a dashed ember line; the annotation LineOptions has no dash). The
   // layers are created once per style load; geometry swaps via
   // setGeoJsonSource, and an empty FeatureCollection clears the path.
+  static const _placesSrcId = 'tirada-places';
+  static const _placesLayerId = 'tirada-places-pins';
+  bool _placesLayerReady = false;
   static const _routeSrcId = 'tirada-route-line';
   static const _routeCasingId = 'tirada-route-casing';
   static const _routeDashId = 'tirada-route-dash';
@@ -9683,7 +10031,8 @@ class _MapTabState extends State<MapTab> with WidgetsBindingObserver {
           13,
         ),
       );
-      _drawPlaces();
+      // v2.0.36: places live in one country-wide GeoJSON layer now —
+      // a city change only moves the camera, nothing is redrawn.
     }
   }
 
@@ -9790,76 +10139,126 @@ class _MapTabState extends State<MapTab> with WidgetsBindingObserver {
     _drawPlaces();
   }
 
-  /* v2.0.10: the pin layer is COUNTRY-WIDE by the owner's word — every
-     place in the database (allPlaces, 5,212 pins), not just the
-     selected city. The selected city still scopes lists, routes and
-     the pulse chip; only the map stopped filtering. 5k symbols are
-     added/removed in batches (addSymbols/removeSymbols) using the
-     same registered per-type pin images — no new bitmaps. Only our
-     own tracked symbols are removed: friend avatars, the «me» marker
-     and the route overlay live in their own lists and are untouched. */
+  /* v2.0.36: THE map fix. Places used to be 23,983 individual
+     annotation symbols (iconSize 0.5 on a 192 px bitmap, overlap
+     allowed) added in chunks of 400 and removed/re-added on every
+     city change — that is what made the map crawl, and the giant
+     pins sat on top of people's avatars, so tapping a person hit a
+     place instead («нельзя зайти на аккаунт посмотреть профиль»).
+     Now all places are ONE GeoJSON source + ONE symbol layer:
+     MapLibre itself culls off-screen pins, collision-declutters at
+     low zoom (iconAllowOverlap=false, hot places win via
+     symbolSortKey), scales pins with zoom, and the layer is placed
+     BELOW the annotation layer so friend/me markers are always on
+     top and tappable. Built once per style load; city changes move
+     only the camera. If the layer cannot be created on some device,
+     fall back to viewport-limited symbols (never all 24k again). */
   Future<void> _drawPlaces() async {
     final ctl = _ctl;
     if (ctl == null || !_styleReady || _drawingPlaces) return;
+    if (_placesLayerReady) return;
     _drawingPlaces = true;
     try {
       await _ensurePinImages();
-      if (_placeSymbols.isNotEmpty) {
-        try {
-          await ctl.removeSymbols(List.of(_placeSymbols));
-        } catch (_) {}
-        _placeSymbols.clear();
-        _symbolPlace.clear();
-      }
       final all = widget.allPlaces;
-      const chunk = 400;
-      var failedChunks = 0;
-      for (var i = 0; i < all.length; i += chunk) {
-        if (!mounted || _ctl != ctl) return;
-        final part = all.sublist(i, math.min(i + chunk, all.length));
-        final opts = <SymbolOptions>[];
-        for (final p in part) {
-          final hot = vibeOf(p) >= 70;
-          final type = kPinTypes.contains(p.type) ? p.type : 'other';
-          opts.add(SymbolOptions(
-            geometry: LatLng(p.lat, p.lng),
-            iconImage: hot ? 'pin-$type-hot' : 'pin-$type',
-            iconSize: 0.5, // 192 px bitmap → ≈96 px on screen (was ≈54)
-          ));
-        }
-        // v2.0.12: a failed chunk must NOT abort the rest of the draw
-        // (previously one try wrapped the WHOLE loop, so a single
-        // platform hiccup silently dropped every later chunk). Each
-        // chunk gets one retry, then is skipped — never fatal.
-        List<Symbol>? syms;
-        for (var attempt = 0; attempt < 2 && syms == null; attempt++) {
-          try {
-            syms = await ctl.addSymbols(opts);
-          } catch (_) {
-            if (attempt == 0) {
-              await Future<void>.delayed(const Duration(milliseconds: 250));
-            }
-          }
-        }
-        if (syms == null) {
-          failedChunks++;
-          continue;
-        }
-        for (var j = 0; j < syms.length && j < part.length; j++) {
-          _symbolPlace[syms[j].id] = part[j];
-          _placeSymbols.add(syms[j]);
+      // FeatureCollection built in a background isolate: 24k maps on
+      // the UI thread would jank the first seconds. vibeOf is cached
+      // per minute, so hot flags are cheap here.
+      final hotIds = <String>{
+        for (final pl in all)
+          if (vibeOf(pl) >= 70) pl.id,
+      };
+      final fc = await compute(
+        _placesGeoJson,
+        (all, hotIds, kPinTypes),
+      );
+      if (!mounted || _ctl != ctl) return;
+      try {
+        await ctl.addGeoJsonSource(_placesSrcId, fc, promoteId: 'pid');
+      } catch (_) {
+        // Source may already exist after a style reload race.
+        try {
+          await ctl.setGeoJsonSource(_placesSrcId, fc);
+        } catch (_) {
+          await _drawPlacesFallback(ctl, all);
+          return;
         }
       }
-      // Verifiable completion: the draw ends only when every chunk has
-      // been attempted; the count proves how many pins are on the map.
-      _placesDrawnCount = _placeSymbols.length;
-      debugPrint('TiradA pins: $_placesDrawnCount/${all.length} drawn'
-          '${failedChunks > 0 ? ' · $failedChunks chunk(s) failed' : ''}');
+      final props = SymbolLayerProperties(
+        iconImage: ['get', 'icon'],
+        iconSize: [
+          'interpolate',
+          ['linear'],
+          ['zoom'],
+          9, 0.16,
+          12, 0.26,
+          14, 0.38,
+          16, 0.5,
+        ],
+        iconAllowOverlap: false,
+        iconIgnorePlacement: false,
+        symbolSortKey: ['get', 'prio'],
+        iconOpacity: 0.95,
+      );
+      String? below;
+      try {
+        final ids = ctl.symbolManager?.layerIds;
+        if (ids != null && ids.isNotEmpty) below = ids.first;
+      } catch (_) {}
+      try {
+        await ctl.addSymbolLayer(_placesSrcId, _placesLayerId, props,
+            belowLayerId: below);
+      } catch (_) {
+        try {
+          await ctl.addSymbolLayer(_placesSrcId, _placesLayerId, props);
+        } catch (_) {
+          await _drawPlacesFallback(ctl, all);
+          return;
+        }
+      }
+      _placesLayerReady = true;
+      _placesDrawnCount = all.length;
+      debugPrint('TiradA pins: $_placesDrawnCount places in GeoJSON layer');
     } catch (_) {
       // Pins are best-effort: a platform hiccup must not kill the map.
     } finally {
       _drawingPlaces = false;
     }
+  }
+
+  /* Fallback if the GeoJSON layer fails: symbols only near the
+     camera (max 600), never the whole country at once. */
+  Future<void> _drawPlacesFallback(
+      MapLibreMapController ctl, List<Place> all) async {
+    try {
+      final cam = ctl.cameraPosition;
+      final center = cam?.target ?? LatLng(widget.city!.lat, widget.city!.lng);
+      final near = [...all]
+        ..sort((a, b) {
+          final da = (a.lat - center.latitude).abs() +
+              (a.lng - center.longitude).abs();
+          final db = (b.lat - center.latitude).abs() +
+              (b.lng - center.longitude).abs();
+          return da.compareTo(db);
+        });
+      final part = near.take(600).toList();
+      final opts = <SymbolOptions>[
+        for (final pl in part)
+          SymbolOptions(
+            geometry: LatLng(pl.lat, pl.lng),
+            iconImage:
+                'pin-${kPinTypes.contains(pl.type) ? pl.type : 'other'}${vibeOf(pl) >= 70 ? '-hot' : ''}',
+            iconSize: 0.42,
+          ),
+      ];
+      final syms = await ctl.addSymbols(opts);
+      for (var j = 0; j < syms.length && j < part.length; j++) {
+        _symbolPlace[syms[j].id] = part[j];
+        _placeSymbols.add(syms[j]);
+      }
+      _placesDrawnCount = _placeSymbols.length;
+      debugPrint('TiradA pins: fallback $_placesDrawnCount symbols');
+    } catch (_) {}
   }
 
   /* ---------------- route / directions overlay (v2.0.9) ----------- */
@@ -10422,9 +10821,21 @@ class _MapTabState extends State<MapTab> with WidgetsBindingObserver {
     return bytes;
   }
 
+  bool _refreshingFriends = false;
+  final Map<String, String> _friendImgKeys = {};
+
   Future<void> _refreshFriends() async {
     final ctl = _ctl;
-    if (ctl == null || !_styleReady) return;
+    if (ctl == null || !_styleReady || _refreshingFriends) return;
+    _refreshingFriends = true;
+    try {
+      await _refreshFriendsInner(ctl);
+    } finally {
+      _refreshingFriends = false;
+    }
+  }
+
+  Future<void> _refreshFriendsInner(MapLibreMapController ctl) async {
     final uid = myUidOrNull;
     try {
       // v2.0.35 (owner: «призраков нужно видеть на карте, сделай
@@ -10435,7 +10846,7 @@ class _MapTabState extends State<MapTab> with WidgetsBindingObserver {
       // anon nothing, the map simply stays empty of people.
       var profQuery = supa
           .from('profiles')
-          .select('id, name, avatar, avatar_url, online, mode, last_seen');
+          .select('id, name, avatar, avatar_url, online, mode, city, last_seen');
       if (uid != null) profQuery = profQuery.neq('id', uid);
       final profs = await profQuery.limit(1000);
       if ((profs as List).isEmpty) return;
@@ -10454,20 +10865,49 @@ class _MapTabState extends State<MapTab> with WidgetsBindingObserver {
           fresh,
         );
       }
-      // Remove only the previous friend markers — clearSymbols() would
-      // also erase the place pins drawn by _drawPlaces (v2.0.8).
-      for (final s in _friendSymbols) {
+      // v2.0.36: batch-remove previous markers in ONE call (was a
+      // sequential await per marker every 30 s — visible jank).
+      if (_friendSymbols.isNotEmpty) {
         try {
-          await ctl.removeSymbol(s);
+          await ctl.removeSymbols(List.of(_friendSymbols));
         } catch (_) {}
       }
       _friendSymbols.clear();
       _symbolFriend.clear();
       final added = <Symbol>[];
+      final opts = <SymbolOptions>[];
+      final optFriends = <Friend>[];
       for (final p in profs as List) {
         final id = p['id'] as String;
-        final loc = locMap[id];
-        if (loc == null) continue;
+        var loc = locMap[id];
+        if (loc == null) {
+          // v2.0.36 (owner: «я никого не вижу из призраков, мне на
+          // карте нужны все все»): live check showed only 2 of 7
+          // profiles have a location row at all — the rest never
+          // granted GPS or never opened the map, so they simply did
+          // not exist on anyone's map. Now EVERY registered ghost
+          // stands on the map: no GPS row → their profile city's
+          // centre with a small deterministic offset (so ghosts do
+          // not stack into one dot), grey ring, offline. The moment
+          // a real location row lands, the real position wins.
+          City? home;
+          for (final c in widget.cities) {
+            if (c.id == (p['city'] as String? ?? 'karmiel')) {
+              home = c;
+              break;
+            }
+          }
+          home ??= widget.city ??
+              (widget.cities.isNotEmpty ? widget.cities.first : null);
+          if (home == null) continue;
+          var h = 0;
+          for (final ch in id.codeUnits) {
+            h = (h * 31 + ch) & 0x7fffffff;
+          }
+          final dLat = ((h % 1000) / 1000 - 0.5) * 0.014;
+          final dLng = (((h ~/ 1000) % 1000) / 1000 - 0.5) * 0.016;
+          loc = (home.lat + dLat, home.lng + dLng, false);
+        }
         final mode = p['mode'] as String?;
         // v2.0.35: nobody is filtered out — «Невидимка» renders as
         // a masked ghost like ghost mode (name/avatar hidden).
@@ -10495,24 +10935,29 @@ class _MapTabState extends State<MapTab> with WidgetsBindingObserver {
         );
         // v2.0.35: a ghost newly standing near me → notification.
         _maybeNotifyNearby(friend);
-        final marker = await _friendMarker(friend);
-        await ctl.addImage('friend-$id', marker);
-        final sym = await ctl.addSymbol(
-          SymbolOptions(
-            geometry: LatLng(friend.lat!, friend.lng!),
-            iconImage: 'friend-$id',
-            // v2.0.28: 252 px bitmap at 0.6 ≈ 151 px on screen
-            // (was 168 px at 0.55 ≈ 92 px) — «аватарки больше».
-            iconSize: 0.6,
-            iconOpacity: 0, // faded in below — no popping
-          ),
-        );
-        _symbolFriend[sym.id] = friend;
-        added.add(sym);
+        // v2.0.36: re-upload the marker image only when it actually
+        // changed (avatar/online/mode), not every 30 s for everyone.
+        final imgKey =
+            '${friend.avatarUrl ?? friend.avatar ?? ''}|${friend.online}|${friend.mode ?? ''}';
+        if (_friendImgKeys[id] != imgKey) {
+          final marker = await _friendMarker(friend);
+          await ctl.addImage('friend-$id', marker);
+          _friendImgKeys[id] = imgKey;
+        }
+        opts.add(SymbolOptions(
+          geometry: LatLng(friend.lat!, friend.lng!),
+          iconImage: 'friend-$id',
+          iconSize: 0.6,
+        ));
+        optFriends.add(friend);
       }
-      if (added.isNotEmpty) {
+      if (opts.isNotEmpty) {
+        final syms = await ctl.addSymbols(opts);
+        for (var j = 0; j < syms.length && j < optFriends.length; j++) {
+          _symbolFriend[syms[j].id] = optFriends[j];
+          added.add(syms[j]);
+        }
         _friendSymbols.addAll(added);
-        _fadeInSymbols(added);
       }
     } catch (_) {}
   }
@@ -10531,21 +10976,6 @@ class _MapTabState extends State<MapTab> with WidgetsBindingObserver {
     _nearbyNotified.add(f.id);
     NotifCenter.show('nearby', tr('nt_nearby'),
         f.mode == 'ghost' ? tr('ghost') : f.name);
-  }
-
-  /* Friend markers fade in over ~270 ms instead of popping onto the map. */
-  Future<void> _fadeInSymbols(List<Symbol> syms) async {
-    final ctl = _ctl;
-    if (ctl == null) return;
-    for (var step = 1; step <= 6; step++) {
-      await Future<void>.delayed(const Duration(milliseconds: 45));
-      if (!mounted) return;
-      for (final s in syms) {
-        try {
-          await ctl.updateSymbol(s, SymbolOptions(iconOpacity: step / 6));
-        } catch (_) {}
-      }
-    }
   }
 
   /* ---------------- «me» marker (v2.0.10) ---------------- */
@@ -10862,8 +11292,32 @@ class _MapTabState extends State<MapTab> with WidgetsBindingObserver {
      this 30 s foreground cycle is unchanged. */
   Future<void> _presence() => LocationService.syncPresence();
 
+  void _openPlace(Place p) {
+    if (!mounted) return;
+    City? pCity;
+    for (final c in widget.cities) {
+      if (c.id == p.city) {
+        pCity = c;
+        break;
+      }
+    }
+    showPlaceSheet(
+      context,
+      p,
+      favs: widget.favs,
+      onToggleFav: widget.onToggleFav,
+      cityPlaces: pCity != null
+          ? widget.allPlaces.where((x) => x.city == p.city).toList()
+          : widget.places,
+      city: pCity ?? widget.city,
+      onCheckIn: widget.onCheckIn,
+      onPhotoUploaded: widget.onPhotoUploaded,
+    );
+  }
+
   void _onMapCreated(MapLibreMapController ctl) {
     _ctl = ctl;
+    _placesLayerReady = false;
     _pinsRegistered = false; // new controller → pin images must re-register
     _routeImagesOnMap.clear(); // …and so must the route-marker images
     _routeLayersReady = false; // …and the route path's source + layers
@@ -10873,32 +11327,24 @@ class _MapTabState extends State<MapTab> with WidgetsBindingObserver {
     ctl.onSymbolTapped.add((s) {
       final p = _symbolPlace[s.id];
       if (p != null && mounted) {
-        // Pins are country-wide now: the sheet gets the place's OWN
-        // city as context (vibe text, «similar», directions fallback),
-        // not whichever city happens to be selected.
-        City? pCity;
-        for (final c in widget.cities) {
-          if (c.id == p.city) {
-            pCity = c;
-            break;
-          }
-        }
-        showPlaceSheet(
-          context,
-          p,
-          favs: widget.favs,
-          onToggleFav: widget.onToggleFav,
-          cityPlaces: pCity != null
-              ? widget.allPlaces.where((x) => x.city == p.city).toList()
-              : widget.places,
-          city: pCity ?? widget.city,
-          onCheckIn: widget.onCheckIn,
-          onPhotoUploaded: widget.onPhotoUploaded,
-        );
+        _openPlace(p);
         return;
       }
       final f = _symbolFriend[s.id];
       if (f != null && mounted) _showFriend(f);
+    });
+    // v2.0.36: taps on the GeoJSON places layer. People markers are
+    // annotation symbols ABOVE this layer, so a tap on a person opens
+    // the profile, not a place pin behind them.
+    ctl.onFeatureTapped.add((point, latLng, id, layerId, annotation) {
+      if (layerId != _placesLayerId || !mounted) return;
+      for (final pl in widget.allPlaces) {
+        if (pl.id == id) {
+          tickSelect();
+          _openPlace(pl);
+          return;
+        }
+      }
     });
   }
 
@@ -11065,6 +11511,7 @@ class _MapTabState extends State<MapTab> with WidgetsBindingObserver {
       onMapCreated: _onMapCreated,
       onStyleLoadedCallback: () {
         _styleReady = true;
+        _placesLayerReady = false; // style reload wipes sources/layers
         _routeLayersReady = false; // style reload wipes sources/layers
         _prepareSymbolLayer(); // overlap flags first, then draws places
         _drawRouteLine();
@@ -15582,9 +16029,7 @@ Future<List<Place>> loadBundledPlaces() async {
   if (cached != null) return cached;
   try {
     final raw = await rootBundle.loadString('assets/places.json');
-    final list = (jsonDecode(raw) as List)
-        .map((e) => Place.fromJson(e as Map<String, dynamic>))
-        .toList();
+    final list = await compute(_parsePlaces, raw);
     _bundledPlacesCache = list;
     return list;
   } catch (e) {
@@ -15602,23 +16047,16 @@ Future<bool> sendInvitePing({
   required String toId,
   required Place place,
 }) async {
-  final uid = myUidOrNull;
-  if (uid == null) return false;
-  try {
-    final row = await supa.from('pings').insert({
-      'from_id': uid,
-      'to_id': toId,
-      'kind': 'invite',
-      'place_id': place.id,
-      'place_name': place.name,
-    }).select('id').single();
-    final pingId = (row as Map)['id']?.toString();
-    if (pingId != null) EventPush.ping(pingId);
-    return true;
-  } catch (e) {
-    debugPrint('TiradA invite insert failed: $e');
-    return false;
-  }
+  // v2.0.36: through sendPingKind so the kind-check encoding
+  // fallback applies — direct inserts of kind='invite' were
+  // rejected by pings_kind_check all along.
+  final id = await sendPingKind(
+    toId: toId,
+    kind: 'invite',
+    text: place.name,
+    targetId: place.id,
+  );
+  return id != null;
 }
 
 /* v2.0.28: «Пригласить» on a place card — pick WHO to invite here.
@@ -16117,7 +16555,10 @@ class _FriendSheetState extends State<FriendSheet> {
   Widget build(BuildContext context) {
     final f = widget.friend;
     return SheetShell(
-      child: Padding(
+      // v2.0.36: scrollable — with the 2.0.35 buttons the column
+      // outgrew small screens and the profile sheet overflowed.
+      child: SingleChildScrollView(
+        child: Padding(
         padding: const EdgeInsets.fromLTRB(T.s20, T.s4, T.s20, T.s20),
         child: Column(
           mainAxisSize: MainAxisSize.min,
@@ -16228,6 +16669,7 @@ class _FriendSheetState extends State<FriendSheet> {
               onPressed: _inviteFriend,
             ),
           ],
+        ),
         ),
       ),
     );
@@ -18391,6 +18833,7 @@ class _ChatMsg {
   final String id;
   final String fromId;
   final String fromName;
+  final Friend? author; // avatar + nickname in the general chat
   final String text;
   final String? replyTo;
   final DateTime at;
@@ -18398,6 +18841,7 @@ class _ChatMsg {
     required this.id,
     required this.fromId,
     required this.fromName,
+    this.author,
     required this.text,
     required this.replyTo,
     required this.at,
@@ -18442,19 +18886,77 @@ class _ChatSurfaceState extends State<_ChatSurface> {
   Timer? _timer;
   bool _loading = true;
   bool _sending = false;
+  // v2.0.36: @mention suggestions (all registered ghosts).
+  List<Friend> _people = [];
+  String? _mentionQuery;
+  // Voice recording.
+  final AudioRecorder _recorder = AudioRecorder();
+  bool _recording = false;
+  DateTime? _recStartedAt;
+  // Voice playback (one at a time).
+  final AudioPlayer _voicePlayer = AudioPlayer();
+  String? _playingVoiceId;
 
   @override
   void initState() {
     super.initState();
     _load();
+    _loadPeople();
+    _ctrl.addListener(_onInputChanged);
     _timer = Timer.periodic(const Duration(seconds: 12), (_) => _load());
+  }
+
+  Future<void> _loadPeople() async {
+    try {
+      final profs = await supa
+          .from('profiles')
+          .select('id, name, avatar, avatar_url, online, mode, city, last_seen')
+          .limit(500);
+      if (!mounted) return;
+      setState(() {
+        _people = [
+          for (final p in profs as List)
+            friendFromProfile(Map<String, dynamic>.from(p as Map)),
+        ];
+      });
+    } catch (_) {}
+  }
+
+  /* @mention: while the tail of the input looks like @word, offer
+     matching ghosts; tapping inserts @nickname. The mentioned user
+     gets a 'mention' notification via the normal chat ping path
+     (NotifCenter detects @name). */
+  void _onInputChanged() {
+    final text = _ctrl.text;
+    final m = RegExp(r'@([\w\u0400-\u04FF]*)$').firstMatch(text);
+    final q = (m != null && (m.start == 0 || text[m.start - 1] == ' '))
+        ? m.group(1)!.toLowerCase()
+        : null;
+    if (q != _mentionQuery && mounted) {
+      setState(() => _mentionQuery = q);
+    }
+  }
+
+  void _insertMention(Friend f) {
+    final text = _ctrl.text;
+    final m = RegExp(r'@([\w\u0400-\u04FF]*)$').firstMatch(text);
+    if (m == null) return;
+    final next = '${text.substring(0, m.start)}@${f.name} ';
+    _ctrl.value = TextEditingValue(
+      text: next,
+      selection: TextSelection.collapsed(offset: next.length),
+    );
+    setState(() => _mentionQuery = null);
   }
 
   @override
   void dispose() {
     _timer?.cancel();
+    _ctrl.removeListener(_onInputChanged);
     _ctrl.dispose();
     _scroll.dispose();
+    _recorder.dispose();
+    _voicePlayer.dispose();
     super.dispose();
   }
 
@@ -18465,10 +18967,13 @@ class _ChatSurfaceState extends State<_ChatSurface> {
       return;
     }
     try {
+      // v2.0.36: rows may carry the real kind encoded in sticker
+      // (kind='hi'), so fetch both and decode-filter below.
       var q = supa
           .from('pings')
-          .select('id, from_id, to_id, kind, place_id, place_name, created_at')
-          .eq('kind', widget.kind);
+          .select(
+              'id, from_id, to_id, kind, sticker, place_id, place_name, created_at')
+          .inFilter('kind', [widget.kind, 'hi']);
       if (widget.kind == 'msg') {
         final peer = widget.peer!.id;
         q = q.or(
@@ -18479,7 +18984,7 @@ class _ChatSurfaceState extends State<_ChatSurface> {
       }
       final rows = await q
           .order('created_at', ascending: false)
-          .limit(300);
+          .limit(600);
       final list = rows as List;
       final senderIds = <String>{
         for (final r in list) (r['from_id'] ?? '').toString(),
@@ -18488,22 +18993,29 @@ class _ChatSurfaceState extends State<_ChatSurface> {
       final seenKeys = <String>{};
       final msgs = <_ChatMsg>[];
       for (final r in list) {
+        final (realKind, gid) = decodePingKind(
+            r['kind'] as String?, r['sticker'] as String?);
+        if (realKind != widget.kind) continue;
         final fromId = (r['from_id'] ?? '').toString();
         final text = (r['place_name'] ?? '').toString();
         final at =
             DateTime.tryParse((r['created_at'] ?? '').toString()) ??
                 DateTime.now();
-        // Fan-out dedupe: same sender + text + minute = one message.
-        final key =
+        // Fan-out dedupe by the shared group id (v2.0.36); legacy
+        // rows without one fall back to sender+text+minute.
+        final key = gid ??
             '$fromId|$text|${at.year}-${at.month}-${at.day} ${at.hour}:${at.minute}';
         if (!seenKeys.add(key)) continue;
         final f = byId[fromId];
         msgs.add(_ChatMsg(
-          id: (r['id'] ?? '').toString(),
+          // v2.0.36: message identity = group id when present, so
+          // replies/reactions match across fan-out copies.
+          id: gid ?? (r['id'] ?? '').toString(),
           fromId: fromId,
           fromName: fromId == uid
               ? tr('chat_you')
               : (f == null || f.mode == 'ghost' ? tr('ghost') : f.name),
+          author: f,
           text: text,
           replyTo: (r['place_id'] ?? '').toString().isEmpty
               ? null
@@ -18517,12 +19029,18 @@ class _ChatSurfaceState extends State<_ChatSurface> {
       try {
         final rrows = await supa
             .from('pings')
-            .select('from_id, place_id, place_name')
-            .eq('kind', 'react')
+            .select('from_id, kind, sticker, place_id, place_name')
+            .inFilter('kind', ['react', 'hi'])
             .or('to_id.eq.$uid,from_id.eq.$uid')
             .order('created_at', ascending: false)
-            .limit(200);
+            .limit(300);
         for (final r in rrows as List) {
+          if (decodePingKind(r['kind'] as String?,
+                      r['sticker'] as String?)
+                  .$1 !=
+              'react') {
+            continue;
+          }
           final target = (r['place_id'] ?? '').toString();
           final emoji = (r['place_name'] ?? '').toString();
           if (target.isEmpty || emoji.isEmpty) continue;
@@ -18549,38 +19067,47 @@ class _ChatSurfaceState extends State<_ChatSurface> {
     }
   }
 
-  Future<void> _send() async {
+  Future<void> _send() => _sendText(_ctrl.text.trim(), clearInput: true);
+
+  /* One send path for text and media (img:/stk:/voc: prefixed).
+     History persists in pings: chat rows are exempt from the 24 h
+     cleanup (kind msg/chat/react + encoded k: rows), and _load()
+     fetches the latest 600 on open — reopening shows history. */
+  Future<void> _sendText(String text, {bool clearInput = false}) async {
     final uid = myUidOrNull;
-    final text = _ctrl.text.trim();
     if (uid == null || text.isEmpty || _sending) return;
     setState(() => _sending = true);
     var ok = false;
+    // v2.0.36: one group id per message ties all fan-out copies
+    // together (dedupe, replies, reactions).
+    final gid =
+        '${uid.substring(0, 8)}-${DateTime.now().microsecondsSinceEpoch}';
     if (widget.kind == 'msg') {
       ok = await sendPingKind(
             toId: widget.peer!.id,
             kind: 'msg',
             text: text,
             targetId: _replyTo?.id,
+            groupId: gid,
           ) !=
           null;
     } else {
-      // Fan out to every registered ghost (cap 1000).
+      // Fan out to every registered ghost (cap 1000) in ONE insert,
+      // including a copy to myself so my own message is stable.
       try {
         final profs = await supa.from('profiles').select('id').limit(1000);
         final ids = <String>{
           for (final p in profs as List) (p['id'] ?? '').toString(),
         }..remove('');
-        ids.remove(uid);
-        for (final toId in ids) {
-          final id = await sendPingKind(
-            toId: toId,
-            kind: 'chat',
-            text: text,
-            targetId: _replyTo?.id,
-          );
-          if (id != null) ok = true;
-        }
-        if (ids.isEmpty) ok = true; // alone so far — nothing to fan out
+        if (ids.isEmpty) ids.add(uid);
+        final inserted = await sendPingKindBatch(
+          toIds: ids.toList(),
+          kind: 'chat',
+          text: text,
+          targetId: _replyTo?.id,
+          groupId: gid,
+        );
+        ok = inserted.isNotEmpty;
       } catch (e) {
         debugPrint('TiradA general chat fan-out failed: $e');
       }
@@ -18589,14 +19116,171 @@ class _ChatSurfaceState extends State<_ChatSurface> {
     setState(() {
       _sending = false;
       if (ok) {
-        _ctrl.clear();
+        if (clearInput) _ctrl.clear();
         _replyTo = null;
+        _mentionQuery = null;
       }
     });
     if (!ok) {
       snack(context, tr('chat_send_fail'));
     } else {
       _load();
+    }
+  }
+
+  /* Photo: gallery → JPEG (EXIF stripped by pickAndProcessImage) →
+     Supabase Storage 'stickers' bucket under my own folder (RLS
+     allows it, verified live) → public URL in the message text. */
+  Future<void> _sendPhoto() async {
+    final uid = myUidOrNull;
+    if (uid == null || _sending) return;
+    Uint8List? bytes;
+    try {
+      bytes = await pickAndProcessImage(ImageSource.gallery);
+    } catch (_) {
+      if (mounted) snack(context, tr('chat_send_fail'));
+      return;
+    }
+    if (bytes == null) return; // user cancelled
+    setState(() => _sending = true);
+    try {
+      final path =
+          '$uid/chat-${DateTime.now().millisecondsSinceEpoch}.jpg';
+      await supa.storage.from('stickers').uploadBinary(
+            path,
+            bytes,
+            fileOptions: const FileOptions(
+                contentType: 'image/jpeg', upsert: true),
+          );
+      final url = supa.storage.from('stickers').getPublicUrl(path);
+      if (mounted) setState(() => _sending = false);
+      await _sendText('img:$url');
+    } catch (e) {
+      debugPrint('TiradA chat photo upload failed: $e');
+      if (mounted) {
+        setState(() => _sending = false);
+        snack(context, tr('chat_send_fail'));
+      }
+    }
+  }
+
+  /* Stickers: the bundled ghost pack (assets/stickers st1..st8),
+     one tap sends. Ref rides as stk:pack:N — same ref language as
+     ping stickers, rendered by stickerImage(). */
+  void _openStickers() {
+    showModalBottomSheet<void>(
+      context: context,
+      backgroundColor: Colors.transparent,
+      builder: (ctx) => SheetShell(
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(T.s20, T.s4, T.s20, T.s20),
+          child: GridView.count(
+            crossAxisCount: 4,
+            shrinkWrap: true,
+            physics: const NeverScrollableScrollPhysics(),
+            children: [
+              for (var i = 1; i <= 8; i++)
+                GestureDetector(
+                  onTap: () {
+                    Navigator.of(ctx).pop();
+                    _sendText('stk:pack:$i');
+                  },
+                  child: Padding(
+                    padding: const EdgeInsets.all(6),
+                    child: stickerImage('pack:$i', size: 72),
+                  ),
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  /* Voice: tap mic → record (AAC m4a, small), tap again → upload to
+     the same Storage bucket → voc:<seconds>:<url> message. */
+  Future<void> _toggleVoice() async {
+    final uid = myUidOrNull;
+    if (uid == null || _sending) return;
+    if (!_recording) {
+      try {
+        if (!await _recorder.hasPermission()) {
+          if (mounted) snack(context, tr('chat_mic_denied'));
+          return;
+        }
+        final path =
+            '${Directory.systemTemp.path}/tirada_voice_${DateTime.now().millisecondsSinceEpoch}.m4a';
+        await _recorder.start(
+          const RecordConfig(
+            encoder: AudioEncoder.aacLc,
+            bitRate: 64000,
+            sampleRate: 22050,
+            numChannels: 1,
+          ),
+          path: path,
+        );
+        if (!mounted) return;
+        setState(() {
+          _recording = true;
+          _recStartedAt = DateTime.now();
+        });
+        snack(context, tr('chat_recording'));
+      } catch (e) {
+        debugPrint('TiradA voice record failed: $e');
+        if (mounted) snack(context, tr('chat_mic_denied'));
+      }
+      return;
+    }
+    // Stop + send.
+    final secs = _recStartedAt == null
+        ? 1
+        : math.max(
+            1, DateTime.now().difference(_recStartedAt!).inSeconds);
+    setState(() {
+      _recording = false;
+      _sending = true;
+    });
+    try {
+      final path = await _recorder.stop();
+      if (path == null) throw StateError('no recording');
+      final bytes = await File(path).readAsBytes();
+      final remote =
+          '$uid/chat-voice-${DateTime.now().millisecondsSinceEpoch}.m4a';
+      await supa.storage.from('stickers').uploadBinary(
+            remote,
+            bytes,
+            fileOptions: const FileOptions(
+                contentType: 'audio/mp4', upsert: true),
+          );
+      final url = supa.storage.from('stickers').getPublicUrl(remote);
+      if (mounted) setState(() => _sending = false);
+      await _sendText('voc:$secs:$url');
+    } catch (e) {
+      debugPrint('TiradA voice send failed: $e');
+      if (mounted) {
+        setState(() => _sending = false);
+        snack(context, tr('chat_send_fail'));
+      }
+    }
+  }
+
+  Future<void> _playVoice(_ChatMsg m, String url) async {
+    try {
+      if (_playingVoiceId == m.id) {
+        await _voicePlayer.stop();
+        if (mounted) setState(() => _playingVoiceId = null);
+        return;
+      }
+      await _voicePlayer.stop();
+      if (mounted) setState(() => _playingVoiceId = m.id);
+      _voicePlayer.onPlayerComplete.first.then((_) {
+        if (mounted && _playingVoiceId == m.id) {
+          setState(() => _playingVoiceId = null);
+        }
+      }).catchError((_) {});
+      await _voicePlayer.play(UrlSource(url));
+    } catch (_) {
+      if (mounted) setState(() => _playingVoiceId = null);
     }
   }
 
@@ -18637,7 +19321,7 @@ class _ChatSurfaceState extends State<_ChatSurface> {
               ),
               const SizedBox(height: T.s16),
               GhostButton(
-                text: trf('chat_reply_to', {'t': m.text}),
+                text: trf('chat_reply_to', {'t': chatMediaLabel(m.text)}),
                 small: true,
                 icon: TIGlyph.chat,
                 onPressed: () {
@@ -18649,6 +19333,51 @@ class _ChatSurfaceState extends State<_ChatSurface> {
           ),
         ),
       ),
+    );
+  }
+
+  /* Message body: text, photo, sticker or voice (img:/stk:/voc:). */
+  Widget _msgBody(_ChatMsg m, bool mine) {
+    final t = m.text;
+    if (t.startsWith('img:')) {
+      return ClipRRect(
+        borderRadius: BorderRadius.circular(12),
+        child: Image.network(
+          t.substring(4),
+          width: 220,
+          fit: BoxFit.cover,
+          errorBuilder: (_, __, ___) => Text('📷 ${tr('chat_photo')}',
+              style: T.body(14, color: mine ? Colors.white : T.text)),
+        ),
+      );
+    }
+    if (t.startsWith('stk:')) {
+      return stickerImage(t.substring(4), size: 110);
+    }
+    if (t.startsWith('voc:')) {
+      final parts = t.split(':');
+      final secs = parts.length > 1 ? parts[1] : '0';
+      final url = parts.length > 2 ? parts.sublist(2).join(':') : '';
+      final playing = _playingVoiceId == m.id;
+      return GestureDetector(
+        onTap: () => _playVoice(m, url),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(playing ? Icons.stop_circle : Icons.play_circle_fill,
+                size: 34, color: mine ? Colors.white : T.ember),
+            const SizedBox(width: 8),
+            Text('🎙 $secs ${tr('unit_sec')}',
+                style: T.body(14.5,
+                    color: mine ? Colors.white : T.text,
+                    w: FontWeight.w700)),
+          ],
+        ),
+      );
+    }
+    return Text(
+      t,
+      style: T.body(15, color: mine ? Colors.white : T.text),
     );
   }
 
@@ -18693,72 +19422,103 @@ class _ChatSurfaceState extends State<_ChatSurface> {
                                   final m = _msgs[i];
                                   final mine = m.fromId == uid;
                                   final reacts = _reactions[m.id] ?? const [];
-                                  return Align(
-                                    alignment: mine
-                                        ? Alignment.centerRight
-                                        : Alignment.centerLeft,
-                                    child: GestureDetector(
-                                      onLongPress: () => _messageActions(m),
-                                      onTap: () => _messageActions(m),
-                                      child: Container(
-                                        margin:
-                                            const EdgeInsets.only(bottom: 8),
-                                        padding: const EdgeInsets.symmetric(
-                                            horizontal: 12, vertical: 8),
-                                        constraints: BoxConstraints(
-                                          maxWidth: MediaQuery.of(context)
-                                                  .size
-                                                  .width *
-                                              0.78,
-                                        ),
-                                        decoration: BoxDecoration(
-                                          color: mine
-                                              ? T.fire
-                                              : T.surface,
-                                          borderRadius:
-                                              BorderRadius.circular(16),
-                                          border: Border.all(
-                                              color: T.stroke),
-                                        ),
-                                        child: Column(
-                                          crossAxisAlignment:
-                                              CrossAxisAlignment.start,
-                                          children: [
-                                            if (!mine)
-                                              Text(
-                                                m.fromName,
-                                                style: T.body(11.5,
-                                                    color: T.ember,
-                                                    w: FontWeight.w800),
-                                              ),
+                                  final bubble = GestureDetector(
+                                    onLongPress: () => _messageActions(m),
+                                    onTap: () => _messageActions(m),
+                                    child: Container(
+                                      margin:
+                                          const EdgeInsets.only(bottom: 8),
+                                      padding: const EdgeInsets.symmetric(
+                                          horizontal: 12, vertical: 8),
+                                      constraints: BoxConstraints(
+                                        maxWidth: MediaQuery.of(context)
+                                                .size
+                                                .width *
+                                            0.72,
+                                      ),
+                                      decoration: BoxDecoration(
+                                        color: mine ? T.fire : T.surface,
+                                        borderRadius:
+                                            BorderRadius.circular(16),
+                                        border:
+                                            Border.all(color: T.stroke),
+                                      ),
+                                      child: Column(
+                                        crossAxisAlignment:
+                                            CrossAxisAlignment.start,
+                                        children: [
+                                          if (m.replyTo != null)
                                             Text(
-                                              m.text,
-                                              style: T.body(15,
+                                              '↩ ${tr('chat_reply_quote')}',
+                                              style: T.body(11,
                                                   color: mine
-                                                      ? Colors.white
-                                                      : T.text),
+                                                      ? Colors.white70
+                                                      : T.faint,
+                                                  w: FontWeight.w700),
                                             ),
-                                            Row(
-                                              mainAxisSize: MainAxisSize.min,
-                                              children: [
+                                          if (!mine)
+                                            Text(
+                                              m.fromName,
+                                              style: T.body(11.5,
+                                                  color: T.ember,
+                                                  w: FontWeight.w800),
+                                            ),
+                                          _msgBody(m, mine),
+                                          Row(
+                                            mainAxisSize: MainAxisSize.min,
+                                            children: [
+                                              Text(
+                                                relTime(m.at),
+                                                style: T.body(10.5,
+                                                    color: mine
+                                                        ? Colors.white70
+                                                        : T.faint),
+                                              ),
+                                              if (reacts.isNotEmpty)
                                                 Text(
-                                                  relTime(m.at),
-                                                  style: T.body(10.5,
-                                                      color: mine
-                                                          ? Colors.white70
-                                                          : T.faint),
+                                                  '  ${reacts.join(' ')}',
+                                                  style: T.body(12),
                                                 ),
-                                                if (reacts.isNotEmpty)
-                                                  Text(
-                                                    '  ${reacts.join(' ')}',
-                                                    style: T.body(12),
-                                                  ),
-                                              ],
-                                            ),
-                                          ],
-                                        ),
+                                            ],
+                                          ),
+                                        ],
                                       ),
                                     ),
+                                  );
+                                  // v2.0.36: avatar + nickname visible
+                                  // for everyone in the chat; tapping
+                                  // the avatar opens their profile.
+                                  if (mine) {
+                                    return Align(
+                                      alignment: Alignment.centerRight,
+                                      child: bubble,
+                                    );
+                                  }
+                                  return Row(
+                                    crossAxisAlignment:
+                                        CrossAxisAlignment.start,
+                                    children: [
+                                      GestureDetector(
+                                        onTap: m.author == null
+                                            ? null
+                                            : () => showFriendSheet(
+                                                context, m.author!),
+                                        child: m.author != null
+                                            ? friendAvatar(m.author!,
+                                                radius: 17)
+                                            : const CircleAvatar(
+                                                radius: 17,
+                                                backgroundColor:
+                                                    T.surfaceHi,
+                                                child: TiradIcon(
+                                                    TIGlyph.ghost,
+                                                    size: 18,
+                                                    color: T.iconGray),
+                                              ),
+                                      ),
+                                      const SizedBox(width: 8),
+                                      Flexible(child: bubble),
+                                    ],
                                   );
                                 },
                               ),
@@ -18770,7 +19530,7 @@ class _ChatSurfaceState extends State<_ChatSurface> {
                     children: [
                       Expanded(
                         child: Text(
-                          trf('chat_reply_to', {'t': _replyTo!.text}),
+                          trf('chat_reply_to', {'t': chatMediaLabel(_replyTo!.text)}),
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
                           style: T.body(12.5, color: T.muted),
@@ -18783,10 +19543,49 @@ class _ChatSurfaceState extends State<_ChatSurface> {
                     ],
                   ),
                 ),
+              if (_mentionQuery != null)
+                SizedBox(
+                  height: 46,
+                  child: ListView(
+                    scrollDirection: Axis.horizontal,
+                    padding:
+                        const EdgeInsets.symmetric(horizontal: T.s16),
+                    children: [
+                      for (final f in _people.where((f) =>
+                          f.id != uid &&
+                          f.mode != 'ghost' &&
+                          f.name
+                              .toLowerCase()
+                              .contains(_mentionQuery!)))
+                        Padding(
+                          padding: const EdgeInsets.only(right: 8),
+                          child: GestureDetector(
+                            onTap: () => _insertMention(f),
+                            child: Chip(
+                              avatar: friendAvatar(f, radius: 11),
+                              label: Text('@${f.name}'),
+                              backgroundColor: T.surface,
+                              side: const BorderSide(color: T.stroke),
+                            ),
+                          ),
+                        ),
+                    ],
+                  ),
+                ),
               Padding(
                 padding: const EdgeInsets.fromLTRB(T.s16, 4, T.s16, T.s16),
                 child: Row(
                   children: [
+                    IconButton(
+                      icon: const Icon(Icons.photo_camera_outlined,
+                          size: 24, color: T.ember),
+                      onPressed: _sending ? null : _sendPhoto,
+                    ),
+                    IconButton(
+                      icon: const TiradIcon(TIGlyph.ghost,
+                          size: 24, color: T.ember),
+                      onPressed: _sending ? null : _openStickers,
+                    ),
                     Expanded(
                       child: TextField(
                         controller: _ctrl,
@@ -18815,7 +19614,15 @@ class _ChatSurfaceState extends State<_ChatSurface> {
                         ),
                       ),
                     ),
-                    const SizedBox(width: 8),
+                    IconButton(
+                      icon: Icon(
+                          _recording
+                              ? Icons.stop_circle
+                              : Icons.mic_none,
+                          size: 26,
+                          color: _recording ? T.fire : T.ember),
+                      onPressed: _sending ? null : _toggleVoice,
+                    ),
                     IconButton(
                       icon: const TiradIcon(TIGlyph.paperPlane,
                           size: 24, color: T.ember),

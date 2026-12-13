@@ -257,7 +257,7 @@ Deno.serve(async (req) => {
   if (event === "ping") {
     const pingId = String(payload?.ping_id ?? "");
     if (!UUID_RE.test(pingId)) return Response.json({ error: "bad ping_id" }, { status: 400 });
-    const rows = await rest(`pings?select=id,from_id,to_id,kind,place_name,created_at&id=eq.${pingId}&limit=1`);
+    const rows = await rest(`pings?select=id,from_id,to_id,kind,sticker,place_name,created_at&id=eq.${pingId}&limit=1`);
     const ping = Array.isArray(rows) ? rows[0] : null;
     if (!ping) return Response.json({ sent: 0, note: "ping not found" });
     if (ping.from_id !== caller) return new Response("forbidden", { status: 403 });
@@ -271,6 +271,12 @@ Deno.serve(async (req) => {
     // notification type — chat, DMs, reactions, all invite kinds,
     // answers, follows, system. Payload text rides in place_name.
     const txt = String(ping.place_name ?? "").slice(0, 160);
+    // v2.0.36: until the pings_kind_check migration runs, the app
+    // encodes the real kind in sticker as k:<kind>[|<groupId>] on a
+    // kind='hi' row — decode it so push texts stay correct.
+    let realKind = String(ping.kind);
+    const stk = String(ping.sticker ?? "");
+    if (stk.startsWith("k:")) realKind = stk.slice(2).split("|")[0];
     const byKind: Record<string, [string, string]> = {
       sticker: ["Прислал тебе стикер", "friends"],
       invite: [`Приглашает тебя в «${txt.slice(0, 80)}»`, "invite"],
@@ -284,11 +290,11 @@ Deno.serve(async (req) => {
       follow: ["Подписался на тебя", "follow"],
       system: [txt, "system"],
     };
-    const [body, type] = byKind[String(ping.kind)] ??
+    const [body, type] = byKind[realKind] ??
       ["Прислал тебе привет", "friends"];
     const targets = await targetsForUsers([String(ping.to_id)]);
     return deliver(sa, targets, title, body, type,
-      { ping_id: pingId, from_id: caller, kind: String(ping.kind) });
+      { ping_id: pingId, from_id: caller, kind: realKind });
   }
 
   if (event === "checkin_photo" || event === "checkin") {
