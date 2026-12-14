@@ -219,8 +219,15 @@ Color get kBorder => T.stroke;
 bool hapticsOn = true;
 
 void tick() {
-  if (hapticsOn) HapticFeedback.lightImpact();
+  // v2.0.39: lightImpact was imperceptible on the owner's Samsung
+  // (and silently dead without the VIBRATE permission, now added).
+  if (hapticsOn) HapticFeedback.mediumImpact();
   UiSound.play(0);
+}
+
+/* Noticeable buzz for incoming events / notifications. */
+void buzz() {
+  if (hapticsOn) HapticFeedback.vibrate();
 }
 
 void tickSelect() {
@@ -229,7 +236,7 @@ void tickSelect() {
 }
 
 void tickMedium() {
-  if (hapticsOn) HapticFeedback.mediumImpact();
+  if (hapticsOn) HapticFeedback.heavyImpact();
   UiSound.play(2);
 }
 
@@ -2192,11 +2199,16 @@ class LocalNotify {
       FlutterLocalNotificationsPlugin();
   static bool _ready = false;
 
+  // v2.0.39: new channel id — Android notification channel settings
+  // are immutable after creation, and the old 'tirada_general'
+  // channel was created without vibration, so notifications never
+  // buzzed («вибрация не работает»).
   static const _channel = AndroidNotificationChannel(
-    'tirada_general',
+    'tirada_general_v2',
     'TiradA anon',
     description: 'Городские уведомления TiradA anon',
     importance: Importance.high,
+    enableVibration: true,
   );
 
   static Future<bool> ensureInit() async {
@@ -2220,6 +2232,7 @@ class LocalNotify {
   /* Show a system notification now. Returns false when the display
      path is unavailable so callers can fall back to a snackbar. */
   static Future<bool> show(String title, String body) async {
+    buzz();
     if (!await ensureInit()) return false;
     try {
       await _plugin.show(
@@ -2228,11 +2241,12 @@ class LocalNotify {
         body,
         const NotificationDetails(
           android: AndroidNotificationDetails(
-            'tirada_general',
+            'tirada_general_v2',
             'TiradA anon',
             channelDescription: 'Городские уведомления TiradA anon',
             importance: Importance.high,
             priority: Priority.high,
+            enableVibration: true,
             icon: '@mipmap/ic_launcher',
           ),
         ),
@@ -2260,11 +2274,12 @@ class LocalNotify {
         every,
         const NotificationDetails(
           android: AndroidNotificationDetails(
-            'tirada_general',
+            'tirada_general_v2',
             'TiradA anon',
             channelDescription: 'Городские уведомления TiradA anon',
             importance: Importance.high,
             priority: Priority.high,
+            enableVibration: true,
             icon: '@mipmap/ic_launcher',
           ),
         ),
@@ -10311,13 +10326,22 @@ class _MapTabState extends State<MapTab> with WidgetsBindingObserver {
       }
       final props = SymbolLayerProperties(
         iconImage: ['get', 'icon'],
+        // v2.0.39 (owner: «когда уменьшается карта не видно всех
+        // мест»): at zoom <=9 pins were 0.16 x 192px bitmap = ~30px
+        // with a ~21px gray disc — at country zoom they dissolved
+        // into the map. Floor is now much higher and stops start at
+        // zoom 4, so pins stay clearly visible zoomed all the way
+        // out; the circle layer below guarantees a bright dot for
+        // every place at any zoom regardless of icon rendering.
         iconSize: [
           'interpolate',
           ['linear'],
           ['zoom'],
-          9, 0.16,
-          12, 0.26,
-          14, 0.38,
+          4, 0.24,
+          7, 0.26,
+          9, 0.3,
+          12, 0.36,
+          14, 0.42,
           16, 0.5,
         ],
         // Owner: «все места в израиле не отображаются на карте» —
@@ -10334,6 +10358,39 @@ class _MapTabState extends State<MapTab> with WidgetsBindingObserver {
       try {
         final ids = ctl.symbolManager?.layerIds;
         if (ids != null && ids.isNotEmpty) below = ids.first;
+      } catch (_) {}
+      // v2.0.39: bright dot under every pin, visible at ANY zoom.
+      // Circles are not collision-culled and do not shrink away:
+      // zoomed out to the whole country every one of the 23,983
+      // places still shows as a red/orange dot.
+      try {
+        await ctl.addCircleLayer(
+          _placesSrcId,
+          'tirada-places-dots',
+          CircleLayerProperties(
+            circleRadius: [
+              'interpolate',
+              ['linear'],
+              ['zoom'],
+              4, 3.0,
+              7, 4.0,
+              9, 5.5,
+              12, 7.0,
+              16, 9.0,
+            ],
+            circleColor: [
+              'case',
+              ['==', ['get', 'prio'], 0],
+              '#FF2D2D',
+              '#FF7A1A',
+            ],
+            circleOpacity: 0.95,
+            circleStrokeColor: '#FFFFFF',
+            circleStrokeWidth: 1.2,
+          ),
+          belowLayerId: below,
+          enableInteraction: false,
+        );
       } catch (_) {}
       try {
         await ctl.addSymbolLayer(_placesSrcId, _placesLayerId, props,
