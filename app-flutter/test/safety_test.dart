@@ -15,7 +15,7 @@ void main() {
   });
   group('BlockList/fileReport guards', () {
     test('fileReport rejects empty target without network', () async {
-      expect(await fileReport(targetId: '', kind: 'chat'), isFalse);
+      expect(await fileReport(targetId: '', kind: 'chat'), ReportOutcome.failed);
     });
   });
   adminPinTests();
