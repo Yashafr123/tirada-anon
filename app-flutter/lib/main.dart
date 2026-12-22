@@ -5758,7 +5758,10 @@ String levelName(int level) {
   return (lo, levelName(lo), lo < kMaxLevel ? levelThreshold(lo + 1) : null);
 }
 
-int dayIndex() => DateTime.now().millisecondsSinceEpoch ~/ 86400000;
+int dayIndex() {
+  final n = DateTime.now();
+  return DateTime.utc(n.year, n.month, n.day).millisecondsSinceEpoch ~/ 86400000;
+}
 
 /* v2.0.24: the weekly quest follows the real calendar week,
    Sunday→Saturday (owner: «с воскресенье до субботы»). The old
@@ -6201,6 +6204,16 @@ const Map<String, (String, String, String)> kStr = {
     'Мы отправили письмо на {email}. Открой ссылку в письме (проверь и спам), потом вернись сюда и войди — профиль и согласие завершатся при входе.',
     'שלחנו מכתב אל {email}. פתח את הקישור במכתב (בדוק גם ספאם), חזור לכאן והיכנס — הפרופיל וההסכמה יושלמו בכניסה.',
     'We sent an email to {email}. Open the link in it (check spam too), then come back and sign in — your profile and consent will be completed on sign-in.'
+  ),
+  'confirm_email_resend': (
+    'Отправить письмо ещё раз',
+    'שלח את המכתב שוב',
+    'Send the email again'
+  ),
+  'confirm_email_resent': (
+    'Письмо отправлено ещё раз. Проверь почту и спам.',
+    'המכתב נשלח שוב. בדוק את הדואר והספאם.',
+    'Email sent again. Check your inbox and spam.'
   ),
   'profiles_load_error': (
     'Не удалось загрузить людей. Проверь соединение — список не подменён старыми данными.',
@@ -12035,6 +12048,28 @@ class _LoginPageState extends State<LoginPage> {
                   ),
                   const SizedBox(height: 8),
                   TextButton(
+                    onPressed: _busy
+                        ? null
+                        : () async {
+                            setState(() => _busy = true);
+                            try {
+                              await supa.auth.resend(
+                                  type: OtpType.signup,
+                                  email: _confirmEmail!);
+                              if (mounted) {
+                                snack(context, tr('confirm_email_resent'));
+                              }
+                            } catch (_) {
+                              if (mounted) {
+                                snack(context, tr('friends_error'));
+                              }
+                            } finally {
+                              if (mounted) setState(() => _busy = false);
+                            }
+                          },
+                    child: Text(tr('confirm_email_resend')),
+                  ),
+                  TextButton(
                     onPressed: () {
                       if (Navigator.of(context).canPop()) {
                         Navigator.of(context).pop();
@@ -15102,11 +15137,12 @@ class _PlaceSheetState extends State<PlaceSheet> {
     } catch (_) {}
     if (!ok) {
       try {
-        await launchUrl(
+        ok = await launchUrl(
             Uri.parse('https://moovitapp.com/tripplan?to=${p.lat},${p.lng}'),
             mode: LaunchMode.externalApplication);
       } catch (_) {}
     }
+    if (!ok && mounted) snack(context, tr('nav_open_fail'));
   }
 
   /* External navigator: Waze deep link first, Google Maps directions
@@ -15297,7 +15333,20 @@ class _PlaceSheetState extends State<PlaceSheet> {
         });
         notifyPhotoReaction(ph);
       }
-    } catch (_) {}
+    } catch (_) {
+      if (mounted) {
+        setState(() {
+          if (mine) {
+            _myFires.add(id);
+            _fires[id] = (_fires[id] ?? 0) + 1;
+          } else {
+            _myFires.remove(id);
+            _fires[id] = math.max(0, (_fires[id] ?? 1) - 1);
+          }
+        });
+        snack(context, tr('friends_error'));
+      }
+    }
   }
 
   bool _reviewSending = false;
@@ -15737,6 +15786,7 @@ class _PlaceSheetState extends State<PlaceSheet> {
                             'text': 'vibe:$level',
                           });
                           if (mounted) snack(context, tr('vibe_thanks'));
+                          await _loadReviews();
                         } catch (_) {
                           if (mounted) snack(context, tr('friends_error'));
                         }
@@ -21067,7 +21117,20 @@ class _PhotoTournamentCardState extends State<PhotoTournamentCard> {
         });
         notifyPhotoReaction(ph);
       }
-    } catch (_) {}
+    } catch (_) {
+      if (mounted) {
+        setState(() {
+          if (mine) {
+            _myFires.add(id);
+            _fires[id] = (_fires[id] ?? 0) + 1;
+          } else {
+            _myFires.remove(id);
+            _fires[id] = math.max(0, (_fires[id] ?? 1) - 1);
+          }
+        });
+        snack(context, tr('friends_error'));
+      }
+    }
   }
 
   @override
