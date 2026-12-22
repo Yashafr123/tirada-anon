@@ -16044,7 +16044,7 @@ class _PlaceSheetState extends State<PlaceSheet> {
                           }).eq('id', ph['id']);
                         } catch (_) {}
                         final owner = (ph['user_id'] ?? '').toString();
-                        var ok = false;
+                        var ok = ReportOutcome.failed;
                         if (owner.isNotEmpty && owner != myUidOrNull) {
                           ok = await fileReport(
                               targetId: owner,
@@ -16157,7 +16157,7 @@ class _PlaceSheetState extends State<PlaceSheet> {
                 GestureDetector(
                   onLongPress: () async {
                     final owner = (r['user_id'] ?? '').toString();
-                    var ok = false;
+                    var ok = ReportOutcome.failed;
                     if (owner.isNotEmpty && owner != myUidOrNull) {
                       ok = await fileReport(
                           targetId: owner, kind: 'review', ref: '${r['id']}');
