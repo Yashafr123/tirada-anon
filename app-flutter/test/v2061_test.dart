@@ -2,8 +2,8 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:tirada_anon/main.dart';
 
 void main() {
-  test('version is 2.0.61', () {
-    expect(kAppVersion, '2.0.61');
+  test('version is 2.0.62', () {
+    expect(kAppVersion, '2.0.62');
   });
 
   test('42501 is a server denial, never legacy fallback', () {

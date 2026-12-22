@@ -1,4 +1,4 @@
-// TiradA anon — native app (Flutter), v2.0.61 (universal APK arm64+armeabi-v7a+x86_64; legacy-schema compatibility: works on the live old schema without the SQL chain).
+// TiradA anon — native app (Flutter), v2.0.62 (universal APK arm64+armeabi-v7a+x86_64; legacy-schema compatibility: works on the live old schema without the SQL chain).
 //
 // A premium design system over the same product: token-driven colors,
 // spacing and type (Inter / Montserrat / Unbounded), a shared component
@@ -37,7 +37,7 @@ import 'package:supabase_flutter/supabase_flutter.dart';
 import 'package:timezone/timezone.dart' as tz;
 import 'package:url_launcher/url_launcher.dart';
 
-const kAppVersion = '2.0.61';
+const kAppVersion = '2.0.62';
 
 /* v2.0.51 (audit): no logcat noise / PII in release builds. */
 void debugPrint(String? message, {int? wrapWidth}) {
@@ -770,6 +770,10 @@ Map<String, dynamic> normalizeLegacyProfileRow(Map<dynamic, dynamic> row,
   m['last_seen_bucket'] = bucket;
   m['online'] = m['online'] == true && bucket == 'now';
   m['is_admin'] = m['is_admin'] == true;
+  final st = m['stats'];
+  if (st is Map && st['followersCount'] is num) {
+    m['followers_count'] = (st['followersCount'] as num).toInt();
+  }
   m.remove('last_seen');
   m.remove('stats');
   m.remove('favorites');
@@ -923,9 +927,28 @@ void logOpError(String op, Object e, [StackTrace? st]) {
 
 bool isBucketMissingError(Object e) {
   final m = e.toString().toLowerCase();
+  // v2.0.62 (boss phone test): StorageException text on the old
+  // prod does not reliably contain '404'/'bucket not found'
+  // (statusCode carries it, message may be just 'Not Found'),
+  // so the legacy fallback never fired and DM voice/photo died.
+  final code = e is StorageException ? (e.statusCode ?? '') : '';
   return m.contains('bucket not found') ||
       m.contains('bucket_not_found') ||
-      (e is StorageException && m.contains('404'));
+      m.contains('bucket does not exist') ||
+      code == '404' ||
+      (e is StorageException &&
+          (m.contains('404') ||
+              (m.contains('not found') && m.contains('bucket'))));
+}
+
+/* Short honest reason for a media failure snack: server code
+   when present, never the raw payload. Pure, unit-tested. */
+String mediaFailReason(Object e) {
+  if (e is StorageException) {
+    return 'storage ${e.statusCode ?? ''} ${e.error ?? ''}'.trim();
+  }
+  if (e is PostgrestException) return 'db ${e.code ?? ''}'.trim();
+  return e.runtimeType.toString();
 }
 
 String secureHex(int bytes) {
@@ -5577,6 +5600,10 @@ Map<String, dynamic> normStats(dynamic raw) {
     'streak': 0,
     'bestStreak': 0,
     'aiXp': 0,
+    // v2.0.62: public follower counter the OWNER's client syncs
+    // from incoming follow pings (old-prod RLS hides other
+    // people's pings, so visitors cannot count directly).
+    'followersCount': 0,
   };
   if (raw is Map) {
     // v2.0.57: normalize types — one non-numeric field in stored
@@ -7488,6 +7515,7 @@ const Map<String, (String, String, String)> kStr = {
   'following_btn': ('Ты подписан ', 'אתה עוקב ', 'Following '),
   'unfollow_done': ('Подписка отменена', 'המעקב בוטל', 'Unfollowed'),
   'followers_stat': ('подписчиков', 'עוקבים', 'followers'),
+  'following_stat': ('подписок', 'עוקב אחרי', 'following'),
   'likes_stat': ('лайков', 'לייקים', 'likes'),
   'photos_stat': ('фото', 'תמונות', 'photos'),
   'profile_photos': ('Фото призрака', 'תמונות הרוח', 'Ghost photos'),
@@ -7857,6 +7885,11 @@ const Map<String, (String, String, String)> kStr = {
     'העלאת הקובץ נכשלה. ההקלטה נשמרה — לחץ «נסה שוב».',
     'Upload failed. Your recording is kept — tap Retry.'
   ),
+  'chat_upload_fail_reason': (
+    'Не отправилось ({e}). Запись сохранена — нажми «Повторить».',
+    'לא נשלח ({e}). ההקלטה נשמרה — לחץ «נסה שוב».',
+    'Not sent ({e}). Recording kept — tap Retry.'
+  ),
   'chat_photo_fail': (
     'Не удалось подготовить фото. Попробуй другое.',
     'לא ניתן היה להכין את התמונה. נסה אחרת.',
@@ -7889,7 +7922,7 @@ const Map<String, (String, String, String)> kStr = {
     'Could not play the voice message.'
   ),
   'friend_state_pending_out': (
-    'Приглашение отправлено',
+    'Ожидание ответа',
     'ההזמנה נשלחה',
     'Invitation sent'
   ),
@@ -12267,6 +12300,7 @@ class Friend {
   final String? lastSeenBucket;
   final double? lat, lng;
   final bool isAdmin;
+  final int? followersCount;
   // v2.0.37: when the REAL position was last published; null =
   // location unknown (never published / permission off).
   final DateTime? locUpdatedAt;
@@ -12283,6 +12317,7 @@ class Friend {
     this.lng,
     this.locUpdatedAt,
     this.isAdmin = false,
+    this.followersCount,
   });
 
   /* v2.0.54: public_profiles computes `online` server-side
@@ -12306,6 +12341,7 @@ class Friend {
         lng: ln,
         locUpdatedAt: upd,
         isAdmin: isAdmin,
+        followersCount: followersCount,
       );
 }
 
@@ -13046,6 +13082,27 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
          join the inbox (answered ones are filtered by my own
          invite_accepted/declined rows). They sort first below. */
       try {
+        // v2.0.62: friend answers of ANY age join the inbox too,
+        // so the inviter actually sees accept/decline (boss:
+        // answer never arrived). Dedupe by id below.
+        final answersIn = await supa
+            .from('pings')
+            .select(
+                'id, from_id, kind, sticker, place_id, place_name, created_at, seen_at')
+            .eq('to_id', uid)
+            .or('kind.eq.invite_accepted,kind.eq.invite_declined,'
+                'sticker.like.k:invite_accepted%,'
+                'sticker.like.k:invite_declined%')
+            .order('created_at', ascending: false)
+            .limit(50) as List;
+        final have0 = {for (final r in list) (r['id'] ?? '').toString()};
+        for (final r in answersIn) {
+          if (!have0.contains((r['id'] ?? '').toString())) list.add(r);
+        }
+      } catch (e, st) {
+        logOpError('load_friend_answers', e, st);
+      }
+      try {
         final invites = await supa
             .from('pings')
             .select(
@@ -13120,10 +13177,13 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
               ((DateTime.tryParse((r['created_at'] ?? '').toString()) ??
                           DateTime.now())
                       .isAfter(cutoff) ||
-                  decodePingKind(
+                  const {
+                        'invite_friend',
+                        'invite_accepted',
+                        'invite_declined',
+                      }.contains(decodePingKind(
                               r['kind'] as String?, r['sticker'] as String?)
-                          .$1 ==
-                      'invite_friend'))
+                          .$1)))
             Ping(
               id: (r['id'] ?? '').toString(),
               from: byId[r['from_id']]!,
@@ -13201,6 +13261,11 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
           }
         }
       } catch (_) {}
+      // v2.0.62: sync my public follower counter from incoming
+      // follow-state pings (visible to me as recipient) into
+      // stats.followersCount, so visitors see a real number
+      // despite RLS hiding my ping rows from them.
+      unawaited(_syncFollowersCount());
       final inbox = [
         for (final p in built)
           if (!blockedIds.contains(p.from.id) &&
@@ -13235,6 +13300,29 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
      RLS delete policy refuses one of them, that failure stays
      silent (debugPrint only) and the 24 h DISPLAY filter in
      _loadPings remains the guarantee for that direction. */
+  Future<void> _syncFollowersCount() async {
+    final uid = myUidOrNull;
+    if (uid == null) return;
+    try {
+      final rows = await supa
+          .from('pings')
+          .select('from_id, kind, sticker, created_at')
+          .eq('to_id', uid)
+          .or(kFollowPingOrFilter)
+          .order('created_at', ascending: false)
+          .limit(1000);
+      final latest = latestFollowKindBySender(rows as List);
+      final count = latest.values.where((k) => k == 'follow').length;
+      if (statInt(_stats, 'followersCount') != count) {
+        _stats['followersCount'] = count;
+        _saveStats();
+        if (mounted) setState(() {});
+      }
+    } catch (e, st) {
+      logOpError('sync_followers_count', e, st);
+    }
+  }
+
   Future<void> _cleanupExpiredPings() async {
     if (_pingsCleanupDone) return;
     final uid = myUidOrNull;
@@ -22279,6 +22367,7 @@ Future<List<dynamic>> fetchPublicProfiles({
   // Legacy profiles table. Column sets shrink if the live
   // table predates avatar_url / is_admin / last_seen.
   for (final cols in [
+    'id, name, avatar, avatar_url, online, last_seen, mode, city, is_admin, stats',
     'id, name, avatar, avatar_url, online, last_seen, mode, city, is_admin',
     'id, name, avatar, avatar_url, online, last_seen, mode, city',
     'id, name, avatar, online, mode, city',
@@ -22317,6 +22406,9 @@ Friend friendFromProfile(Map<String, dynamic> p) {
     // A ghost's freshness stays masked like the identity.
     lastSeenBucket: ghost ? null : normalizeSeenBucket(p['last_seen_bucket']),
     isAdmin: isAdmin,
+    followersCount: p['followers_count'] is num
+        ? (p['followers_count'] as num).toInt()
+        : null,
   );
 }
 
@@ -23350,6 +23442,7 @@ class _FriendProfilePageState extends State<FriendProfilePage> {
   String? _pendingInvitePingId;
   bool _friendBusy = false;
   bool _routeBusy = false;
+  Timer? _friendPoll;
   List<Map<String, dynamic>> _photos = [];
   final Map<String, int> _fires = {};
   final Set<String> _myFires = {};
@@ -23382,6 +23475,28 @@ class _FriendProfilePageState extends State<FriendProfilePage> {
     unawaited(_loadFollowState().then((_) => _loadPhotos()));
     unawaited(_loadFriendshipState());
     unawaited(_loadBlocked());
+    // v2.0.62: while the profile is open, watch for the answer
+    // so the button flips Ожидание -> Вы друзья/Отклонено live
+    // with a snack, no re-entry needed.
+    _friendPoll = Timer.periodic(const Duration(seconds: 10), (_) async {
+      if (_friendBusy) return;
+      final prev = _friendState;
+      await _loadFriendshipState();
+      if (!mounted || prev == _friendState) return;
+      if (_friendState == FriendState.friends) {
+        snack(context, tr('friend_state_friends'));
+      } else if (_friendState == FriendState.declined) {
+        snack(context, tr('friend_state_declined'));
+      } else if (_friendState == FriendState.pendingIn) {
+        snack(context, tr('ping_invite_friend_text'));
+      }
+    });
+  }
+
+  @override
+  void dispose() {
+    _friendPoll?.cancel();
+    super.dispose();
   }
 
   Future<void> _loadBlocked() async {
@@ -23460,7 +23575,15 @@ class _FriendProfilePageState extends State<FriendProfilePage> {
           .order('created_at', ascending: false)
           .limit(1000);
       final latest = latestFollowKindBySender(rows as List);
-      _followers = latest.values.where((k) => k == 'follow').length;
+      // v2.0.62: old-prod RLS hides other people's ping rows,
+      // so this query alone under-reads (boss: followers never
+      // showed). Merge the owner's synced public counter and
+      // my own follow as a floor.
+      var count = latest.values.where((k) => k == 'follow').length;
+      final synced = widget.friend.followersCount;
+      if (synced != null && synced > count) count = synced;
+      if (latest[uid] == 'follow' && count < 1) count = 1;
+      _followers = count;
       kFollowersCache[key] = _followers!;
       if (latest.containsKey(uid)) {
         _following = latest[uid] == 'follow';
@@ -25248,6 +25371,8 @@ class _ProfileTabState extends State<ProfileTab> {
   String? _guestAvatarPath;
   String? _guestEmoji;
   final Map<String, bool> _notif = {};
+  int? _myFollowers;
+  int? _myFollowing;
 
   /* (prefs key, kStr label key) — labels resolve through tr(). */
   static const _notifKinds = <(String, String)>[
@@ -25303,6 +25428,41 @@ class _ProfileTabState extends State<ProfileTab> {
   void initState() {
     super.initState();
     _loadGuestNumber();
+    _loadMyFollowCounts();
+  }
+
+  /* v2.0.62 (boss bug): own profile had NO follower counter at
+     all. Count from follow-state pings both directions (rows
+     addressed to / sent by me are visible under old-prod RLS). */
+  Future<void> _loadMyFollowCounts() async {
+    final uid = myUidOrNull;
+    if (uid == null) return;
+    try {
+      final inRows = await supa
+          .from('pings')
+          .select('from_id, kind, sticker, created_at')
+          .eq('to_id', uid)
+          .or(kFollowPingOrFilter)
+          .order('created_at', ascending: false)
+          .limit(1000);
+      final latestIn = latestFollowKindBySender(inRows as List);
+      final outRows = await supa
+          .from('pings')
+          .select('to_id, kind, sticker, created_at')
+          .eq('from_id', uid)
+          .or(kFollowPingOrFilter)
+          .order('created_at', ascending: false)
+          .limit(1000);
+      final following = followSetFromRows(outRows as List, 'to_id');
+      if (!mounted) return;
+      setState(() {
+        _myFollowers =
+            latestIn.values.where((k) => k == 'follow').length;
+        _myFollowing = following.length;
+      });
+    } catch (e, st) {
+      logOpError('my_follow_counts', e, st);
+    }
   }
 
   Future<void> _loadGuestNumber() async {
@@ -26695,6 +26855,30 @@ class _ProfileTabState extends State<ProfileTab> {
             textAlign: TextAlign.center,
             style: TextStyle(color: kMuted, fontSize: 13),
           ),
+          const SizedBox(height: 16),
+          if (signedIn)
+            Row(
+              children: [
+                Expanded(
+                  child: Column(children: [
+                    Text(_myFollowers == null ? '—' : '$_myFollowers',
+                        style: const TextStyle(
+                            fontSize: 17, fontWeight: FontWeight.w900)),
+                    Text(tr('followers_stat'),
+                        style: TextStyle(color: kMuted, fontSize: 12)),
+                  ]),
+                ),
+                Expanded(
+                  child: Column(children: [
+                    Text(_myFollowing == null ? '—' : '$_myFollowing',
+                        style: const TextStyle(
+                            fontSize: 17, fontWeight: FontWeight.w900)),
+                    Text(tr('following_stat'),
+                        style: TextStyle(color: kMuted, fontSize: 12)),
+                  ]),
+                ),
+              ],
+            ),
           const SizedBox(height: 20),
           if (signedIn) ...[
             sectionLabel(tr('ghost_nick_label')),
@@ -27990,7 +28174,8 @@ class _ChatSurfaceState extends State<_ChatSurface> {
     } catch (e, st) {
       logOpError('chat_photo_upload', e, st);
       _pendingPhotoBytes = bytes; // kept for retry, not lost
-      if (mounted) snack(context, tr('chat_upload_fail'));
+      if (mounted) snack(context, trf('chat_upload_fail_reason',
+                          {'e': mediaFailReason(e)}));
     } finally {
       if (mounted) setState(() => _sending = false);
     }
@@ -28023,7 +28208,8 @@ class _ChatSurfaceState extends State<_ChatSurface> {
       }
     } catch (e, st) {
       logOpError('chat_media_retry', e, st);
-      if (mounted) snack(context, tr('chat_upload_fail'));
+      if (mounted) snack(context, trf('chat_upload_fail_reason',
+                          {'e': mediaFailReason(e)}));
     } finally {
       if (mounted) setState(() => _sending = false);
     }
@@ -28131,7 +28317,12 @@ class _ChatSurfaceState extends State<_ChatSurface> {
         // recorder failure are three different user messages.
         bool hasPerm;
         try {
-          hasPerm = await _recorder.hasPermission();
+          // v2.0.62: ask Android explicitly first — record's
+          // hasPermission alone did not surface the system
+          // dialog on the boss's phone, so recording silently
+          // never started.
+          final mic = await Permission.microphone.request();
+          hasPerm = mic.isGranted || await _recorder.hasPermission();
         } catch (e, st) {
           logOpError('voice_permission_check', e, st);
           if (mounted) snack(context, tr('chat_record_fail'));
@@ -28146,15 +28337,32 @@ class _ChatSurfaceState extends State<_ChatSurface> {
             '${Directory.systemTemp.path}/tirada_voice_${DateTime.now().millisecondsSinceEpoch}.m4a';
         _recHold = Bgm.pauseForVoice();
         try {
-          await _recorder.start(
-            const RecordConfig(
-              encoder: AudioEncoder.aacLc,
-              bitRate: 64000,
-              sampleRate: 22050,
-              numChannels: 1,
-            ),
-            path: path,
-          );
+          // v2.0.62: encoder fallback chain — 22050 Hz AAC is
+          // rejected by some OEM recorders; retry standard
+          // 44100, then WAV, before giving up.
+          Object? startErr;
+          var started = false;
+          for (final cfg in const [
+            RecordConfig(
+                encoder: AudioEncoder.aacLc,
+                bitRate: 64000,
+                sampleRate: 44100,
+                numChannels: 1),
+            RecordConfig(
+                encoder: AudioEncoder.aacLc,
+                bitRate: 64000,
+                numChannels: 1),
+            RecordConfig(encoder: AudioEncoder.wav, numChannels: 1),
+          ]) {
+            try {
+              await _recorder.start(cfg, path: path);
+              started = true;
+              break;
+            } catch (e) {
+              startErr = e;
+            }
+          }
+          if (!started) throw startErr ?? StateError('recorder start');
         } catch (e, st) {
           Bgm.resumeAfterVoice(_recHold);
           _recHold = null;
@@ -28249,7 +28457,8 @@ class _ChatSurfaceState extends State<_ChatSurface> {
       if (filePath != null && await File(filePath).exists()) {
         _pendingVoicePath = filePath;
         _pendingVoiceSecs = secs;
-        if (mounted) snack(context, tr('chat_upload_fail'));
+        if (mounted) snack(context, trf('chat_upload_fail_reason',
+                          {'e': mediaFailReason(e)}));
       } else if (mounted) {
         snack(context, tr(voiceRecordErrorKey(e)));
       }
