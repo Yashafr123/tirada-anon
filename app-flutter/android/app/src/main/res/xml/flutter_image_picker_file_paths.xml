@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  v2.0.53 (report 6): app-level override of image_picker's
+  FileProvider paths (same resource name wins in the merge), so a
+  future plugin update cannot silently widen what the provider
+  can hand to other apps.
+
+  Narrowest paths image_picker allows without breaking camera
+  capture: the plugin creates the camera temp file directly in
+  cacheDir root (ImagePickerDelegate.createTemporaryWritableFile)
+  and resized/copied picks under cacheDir subdirs, and
+  FileProvider paths are directory-granular (no filename
+  patterns). So cache-path "." is the floor; crucially there is
+  NO files-path / external-path / root-path here.
+-->
+<paths>
+    <cache-path name="cached_files" path="." />
+</paths>

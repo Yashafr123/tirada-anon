@@ -1,0 +1,24 @@
+# TiradA anon analyzer config (v2.0.53, report 6).
+# Deliberately small: no flutter_lints include (not a dependency,
+# and a mass-lint migration of the 25k-line monolith would drown
+# real warnings). CI runs analyze with fatal warnings + infos, so
+# anything configured here is a hard gate — keep it noise-free.
+analyzer:
+  exclude:
+    - build/**
+  errors:
+    unused_import: error
+    unused_local_variable: error
+    unused_field: error
+    dead_code: error
+    unnecessary_cast: error
+    deprecated_member_use: error
+
+linter:
+  rules:
+    - avoid_print
+    - unnecessary_this
+    - unnecessary_string_interpolations
+    - prefer_is_empty
+    - prefer_is_not_empty
+    - prefer_final_fields

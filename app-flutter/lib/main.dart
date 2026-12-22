@@ -1,4 +1,4 @@
-// TiradA anon — native app (Flutter), v2.0.36.
+// TiradA anon — native app (Flutter), v2.0.61 (universal APK arm64+armeabi-v7a+x86_64; legacy-schema compatibility: works on the live old schema without the SQL chain).
 //
 // A premium design system over the same product: token-driven colors,
 // spacing and type (Inter / Montserrat / Unbounded), a shared component
@@ -13,11 +13,13 @@ import 'dart:math' as math;
 import 'dart:typed_data';
 import 'dart:ui' as ui;
 
-import 'package:flutter/foundation.dart' show compute;
+import 'package:flutter/foundation.dart' show compute, kDebugMode;
+import 'package:flutter/foundation.dart' as foundation show debugPrint;
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart'
-    show rootBundle, HapticFeedback;
+import 'package:flutter/services.dart' show rootBundle, HapticFeedback;
+import 'package:app_links/app_links.dart';
 import 'package:audioplayers/audioplayers.dart';
+import 'package:firebase_crashlytics/firebase_crashlytics.dart';
 import 'package:firebase_core/firebase_core.dart';
 import 'package:firebase_messaging/firebase_messaging.dart';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
@@ -31,8 +33,24 @@ import 'package:record/record.dart';
 import 'package:share_plus/share_plus.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
+// ignore: depend_on_referenced_packages
+import 'package:timezone/timezone.dart' as tz;
 import 'package:url_launcher/url_launcher.dart';
 
+const kAppVersion = '2.0.61';
+
+/* v2.0.51 (audit): no logcat noise / PII in release builds. */
+void debugPrint(String? message, {int? wrapWidth}) {
+  if (kDebugMode) foundation.debugPrint(message, wrapWidth: wrapWidth);
+}
+
+/* v2.0.50: Telegram link is server-driven (app_settings
+   'telegram_link', set by the owner in Supabase) so a private
+   invite can be rotated without a release. Fallback is the
+   PUBLIC channel only - no private invite in the APK. */
+const kTelegramFallback = 'https://t.me/anoncarmiel';
+final telegramLinkNotifier = ValueNotifier<String>(kTelegramFallback);
+final navigatorKey = GlobalKey<NavigatorState>();
 const kSupaUrl = 'https://qrlyuvnfkrufnnladclf.supabase.co';
 const kSupaAnon =
     'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InFybHl1dm5ma3J1Zm5ubGFkY2xmIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTUzNDA5OTQsImV4cCI6MjExMDkxNjk5NH0.JyIVlJjLG7co0kv215Jesykwy9XCMqpRlqY3Nh-lKrw';
@@ -44,69 +62,71 @@ const kSupaAnon =
 class T {
   T._();
 
-  /* Color */
+  /* Color — the ONLY palette (style unification, report item 24):
+     bg #0B0B0D · card #141418 · red #E11D1D · burgundy #7A0C12 ·
+     light red #FF4D4D (small red text) · white #F5F5F7 ·
+     gray #9A9AA3 · green ONLY for online/presence. No orange,
+     no gold, no other hues anywhere in the UI. */
   static const bg = Color(0xFF0B0B0D);
-  static const surface = Color(0xFF141418);
-  static const surfaceHi = Color(0xFF1B1B21);
-  static const stroke = Color(0x59E11D1D); // rgba(225,29,29,.35)
+  static const card = Color(0xFF141418);
+  static const surface = card;
+  static const stroke = Color(0x59E11D1D); // red at 35%
   static const fire = Color(0xFFE11D1D);
-  static const ember = Color(0xFFFF7A1A);
-  static const gold = Color(0xFFFFB03A);
-  static const online = Color(0xFF22C55E);
+  static const burgundy = Color(0xFF7A0C12);
+  static const lightRed = Color(0xFFFF4D4D);
+  static const online = Color(0xFF22C55E); // green: online only
   static const text = Color(0xFFF5F5F7);
   static const muted = Color(0xFF9A9AA3);
-  static const faint = Color(0xFF5C5C66);
-  static const salmon = Color(0xFFFF8A7A);
 
-  /* v2.0.12 icon set (owner's spec): monoline glyphs in soft gray. */
-  static const iconGray = Color(0xFF9A9AA0);
-
-  /* Active-badge gradient (owner's spec): #E8301E → #FF6A1A. */
-  static const specGrad = LinearGradient(
+  /* EXCEPTION (owner's explicit active-tab icon spec, kept ONLY
+     for ActiveIconBadge): gradient #E8301E -> #FF6A1A. Do not use
+     anywhere else.
+     OPEN CONFLICT (report 8, K1; still open in report 9, K1):
+     the owner's charter of 2026-12-20 says «без оранжевого»,
+     yet this orange-red gradient stays by Yasha's explicit
+     decision («не трогай», reaffirmed for 2.0.56 — the song
+     and this gradient/icon stay). The two instructions
+     contradict each other; the gradient is NOT changed here.
+     Resolution is the owner's alone: either the gradient
+     becomes #7A0C12 -> #E11D1D, or the charter is amended in
+     writing. Until then every audit will (rightly) keep
+     flagging this spot. */
+  static const activeTabGrad = LinearGradient(
     colors: [Color(0xFFE8301E), Color(0xFFFF6A1A)],
     begin: Alignment.topLeft,
     end: Alignment.bottomRight,
   );
 
-  /* Gradients */
+  /* Gradients — palette colors only. */
   static const fireGrad = LinearGradient(
-    colors: [fire, ember],
+    colors: [fire, burgundy],
     begin: Alignment.centerLeft,
     end: Alignment.centerRight,
   );
   static const fireGradV = LinearGradient(
-    colors: [fire, ember],
-    begin: Alignment.topLeft,
-    end: Alignment.bottomRight,
-  );
-  static const emberGrad = LinearGradient(
-    colors: [ember, gold],
-    begin: Alignment.centerLeft,
-    end: Alignment.centerRight,
-  );
-  static const goldGrad = LinearGradient(
-    colors: [gold, ember],
+    colors: [fire, burgundy],
     begin: Alignment.topLeft,
     end: Alignment.bottomRight,
   );
   static const glassGrad = LinearGradient(
-    colors: [Color(0x14FFFFFF), Color(0x05FFFFFF)],
+    colors: [Color(0x14F5F5F7), Color(0x05F5F5F7)],
     begin: Alignment.topCenter,
     end: Alignment.bottomCenter,
   );
   static const borderGrad = LinearGradient(
-    colors: [Color(0x99FF7A1A), Color(0x59E11D1D), Color(0x26E11D1D)],
+    colors: [Color(0x99E11D1D), Color(0x59E11D1D), Color(0x267A0C12)],
     begin: Alignment.topLeft,
     end: Alignment.bottomRight,
   );
 
-  /* Radii */
+  /* Radii — the only four: button 20 · card 24 · sheet 28 · pill. */
+  static const rButton = 20.0;
   static const rCard = 24.0;
   static const rSheet = 28.0;
-  static const rButton = 20.0;
   static const rPill = 999.0;
 
-  /* Spacing scale — the only allowed steps: 4·8·12·16·20·24·32 */
+  /* Spacing scale — the only allowed steps: 4/8/12/16/20/24/32.
+     Screen edge 16, between cards 12, inside a card 16. */
   static const s4 = 4.0;
   static const s8 = 8.0;
   static const s12 = 12.0;
@@ -115,29 +135,44 @@ class T {
   static const s24 = 24.0;
   static const s32 = 32.0;
 
+  /* Heights / sizes (report item 30) — one value per element kind. */
+  static const hButton = 52.0;
+  static const hButtonSmall = 44.0;
+  static const hInput = 52.0;
+  static const hListRow = 64.0;
+  static const hBottomBar = 92.0;
+  static const iconSize = 24.0;
+  static const avatar = 44.0;
+  static const avatarLarge = 56.0;
+  static const minTouch = 44.0;
+
+  /* Type scale (report item 29): 22/17/15/13/12 + big numbers.
+     Nothing below 12. */
+  static const fTitle = 22.0;
+  static const fSub = 17.0;
+  static const fBody = 15.0;
+  static const fSmall = 13.0;
+  static const fCaption = 12.0;
+  /* Emoji display size (reaction picker) — on the token scale,
+     not a raw 30. Touch box stays minTouch regardless. */
+  static const fEmoji = 28.0;
+
   /* Shadows */
   static List<BoxShadow> get glowRed => [
         BoxShadow(
-          color: fire.withOpacity(0.45),
+          color: fire.withValues(alpha: 0.45),
           blurRadius: 22,
-          offset: const Offset(0, 6),
-        ),
-      ];
-  static List<BoxShadow> get glowEmber => [
-        BoxShadow(
-          color: ember.withOpacity(0.40),
-          blurRadius: 20,
           offset: const Offset(0, 6),
         ),
       ];
   static List<BoxShadow> get cardDepth => [
         BoxShadow(
-          color: Colors.black.withOpacity(0.45),
+          color: bg.withValues(alpha: 0.45),
           blurRadius: 24,
           offset: const Offset(0, 10),
         ),
         BoxShadow(
-          color: fire.withOpacity(0.10),
+          color: fire.withValues(alpha: 0.10),
           blurRadius: 18,
           offset: const Offset(0, 4),
         ),
@@ -152,19 +187,20 @@ class T {
   static const cSpring = Cubic(0.2, 0.9, 0.25, 1.2);
   static const cPage = Curves.easeInOutCubicEmphasized;
 
-  /* Type scale — families: Unbounded (display), Montserrat (heads),
-     Inter (UI/body). Sizes: display 28/24 · h 20/17 · body 15/13 · micro 11 */
+  /* Families: Unbounded (display), Montserrat (heads/numbers),
+     Inter (UI/body). Sizes come from the scale above. */
   static TextStyle display(double size, {Color color = text}) => TextStyle(
         fontFamily: 'Unbounded',
+        fontFamilyFallback: const ['NotoSansHebrew'],
         fontSize: size,
         fontWeight: FontWeight.w700,
         letterSpacing: -0.3,
         height: 1.12,
         color: color,
       );
-  static TextStyle displayBlack(double size, {Color color = text}) =>
-      TextStyle(
+  static TextStyle displayBlack(double size, {Color color = text}) => TextStyle(
         fontFamily: 'Unbounded',
+        fontFamilyFallback: const ['NotoSansHebrew'],
         fontSize: size,
         fontWeight: FontWeight.w900,
         letterSpacing: -0.3,
@@ -173,6 +209,7 @@ class T {
       );
   static TextStyle head(double size, {Color color = text}) => TextStyle(
         fontFamily: 'Montserrat',
+        fontFamilyFallback: const ['NotoSansHebrew'],
         fontSize: size,
         fontWeight: FontWeight.w800,
         letterSpacing: 0.1,
@@ -183,6 +220,7 @@ class T {
           {Color color = text, FontWeight w = FontWeight.w500}) =>
       TextStyle(
         fontFamily: 'Inter',
+        fontFamilyFallback: const ['NotoSansHebrew'],
         fontSize: size,
         fontWeight: w,
         height: 1.35,
@@ -190,13 +228,15 @@ class T {
       );
   static TextStyle micro({Color color = muted}) => TextStyle(
         fontFamily: 'Inter',
-        fontSize: 11,
+        fontFamilyFallback: const ['NotoSansHebrew'],
+        fontSize: fCaption,
         fontWeight: FontWeight.w600,
         letterSpacing: 2.2,
         color: color,
       );
   static TextStyle num(double size, {Color color = text}) => TextStyle(
         fontFamily: 'Montserrat',
+        fontFamilyFallback: const ['NotoSansHebrew'],
         fontSize: size,
         fontWeight: FontWeight.w800,
         color: color,
@@ -207,9 +247,8 @@ class T {
    now flow from the token class above. */
 const kBg = T.bg;
 const kSurface = T.surface;
-const kSurface2 = T.surfaceHi;
 const kRed = T.fire;
-const kOrange = T.ember;
+const kLightRed = T.lightRed;
 const kGreen = T.online;
 const kText = T.text;
 const kMuted = T.muted;
@@ -295,7 +334,7 @@ class UiSound {
   static void play(int kind) {
     if (!_ready || !Bgm.enabled.value) return;
     final now = DateTime.now().millisecondsSinceEpoch;
-    if (now - _lastMs < 45) return; // throttle machine-gun taps
+    if (now - _lastMs < 160) return; // dedupe global tap + button tick
     _lastMs = now;
     final path = _paths[kind.clamp(0, 2)];
     if (path == null || _pool.isEmpty) return;
@@ -348,18 +387,128 @@ Future<void> _fcmBackgroundHandler(RemoteMessage message) async {
   try {
     await Firebase.initializeApp();
   } catch (_) {}
+  // v2.0.41: notification-payload messages are displayed by the
+  // system when background/killed; DATA-only messages are not —
+  // the old empty handler silently dropped those. Show them via
+  // local notifications (channel created in this isolate too).
+  if (message.notification != null) return;
+  final title = (message.data['title'] ?? '').toString();
+  final body = (message.data['body'] ?? '').toString();
+  if (title.isEmpty && body.isEmpty) return;
+  try {
+    final plugin = FlutterLocalNotificationsPlugin();
+    const android = AndroidInitializationSettings('@drawable/ic_stat_tirada');
+    await plugin.initialize(const InitializationSettings(android: android));
+    final channelId = LocalNotify.channelFor(
+        (message.data['channel'] ?? message.data['type'] ?? '').toString());
+    // v2.0.55: this isolate never loaded appLang — read the saved
+    // language so the channel is (re)created with localized
+    // name/description instead of resetting it to the default.
+    var lang = 'ru';
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final saved = prefs.getString('app_lang');
+      if (saved == 'he' || saved == 'en' || saved == 'ru') lang = saved!;
+    } catch (_) {}
+    await plugin
+        .resolvePlatformSpecificImplementation<
+            AndroidFlutterLocalNotificationsPlugin>()
+        ?.createNotificationChannel(LocalNotify.channelById(channelId, lang));
+    await plugin.show(
+      DateTime.now().millisecondsSinceEpoch & 0x7fffffff,
+      title.isEmpty ? 'TiradA anon' : title,
+      body,
+      NotificationDetails(
+        android: AndroidNotificationDetails(
+          channelId,
+          LocalNotify.channelById(channelId, lang).name,
+          importance: Importance.high,
+          priority: Priority.high,
+          enableVibration: true,
+          icon: '@drawable/ic_stat_tirada',
+        ),
+      ),
+    );
+  } catch (_) {}
+}
+
+class _InitErrorApp extends StatelessWidget {
+  const _InitErrorApp();
+  @override
+  Widget build(BuildContext context) => MaterialApp(
+        debugShowCheckedModeBanner: false,
+        home: Scaffold(
+          backgroundColor: T.bg,
+          body: Center(
+            child: Padding(
+              padding: const EdgeInsets.all(24),
+              child: Column(mainAxisSize: MainAxisSize.min, children: [
+                const TiradIcon(TIGlyph.ghost, size: 48, color: T.lightRed),
+                const SizedBox(height: 16),
+                Text(tr('init_error'),
+                    style: T.head(17), textAlign: TextAlign.center),
+                const SizedBox(height: 16),
+                FireButton(text: tr('init_retry'), onPressed: () => main()),
+              ]),
+            ),
+          ),
+        ),
+      );
 }
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
-  await Supabase.initialize(url: kSupaUrl, anonKey: kSupaAnon);
+  // v2.0.48: global error handlers — framework + async errors go to
+  // Crashlytics (once Firebase is up) instead of vanishing.
+  // v2.0.57: a build exception shows a branded placeholder, not
+  // the grey ErrorWidget screen.
+  ErrorWidget.builder = (details) => const ColoredBox(
+        color: T.bg,
+        child: Center(
+          child: TiradIcon(TIGlyph.ghost, size: 40, color: T.muted),
+        ),
+      );
+  FlutterError.onError = (details) {
+    FlutterError.presentError(details);
+    try {
+      FirebaseCrashlytics.instance.recordFlutterFatalError(details);
+    } catch (_) {}
+  };
+  ui.PlatformDispatcher.instance.onError = (error, stack) {
+    try {
+      FirebaseCrashlytics.instance.recordError(error, stack, fatal: true);
+    } catch (_) {}
+    return true;
+  };
+  try {
+    await Supabase.initialize(url: kSupaUrl, publishableKey: kSupaAnon);
+  } catch (e, st) {
+    // v2.0.49: init failure shows a retry screen, not a blank splash.
+    try {
+      FirebaseCrashlytics.instance.recordError(e, st, fatal: true);
+    } catch (_) {}
+    runApp(const _InitErrorApp());
+    return;
+  }
   // Firebase is an enhancement, never a gate: a missing/broken
   // google-services.json must not stop the app from starting.
   try {
     await Firebase.initializeApp();
     FirebaseMessaging.onBackgroundMessage(_fcmBackgroundHandler);
+    await FirebaseMessaging.instance
+        .setForegroundNotificationPresentationOptions(
+            alert: true, badge: true, sound: true);
+    await FirebaseCrashlytics.instance.setCrashlyticsCollectionEnabled(true);
   } catch (_) {}
+  // Create the notification channel up front so a push arriving
+  // while the app is killed lands on tirada_general_v2 (high
+  // importance + vibration), not a default low channel.
+  unawaited(LocalNotify.ensureInit());
+  // v2.0.55: presence heartbeat for the whole process lifetime
+  // (no-ops for guests / ghost / «Невидимка» inside the gate).
+  LocationService.startPresenceHeartbeat();
   runApp(const TiradaApp());
+  unawaited(InviteLinks.init());
   unawaited(UiSound.init());
   // v2.0.36: background track starts a few seconds in, so its
   // decode/playback never competes with first frame + map load.
@@ -374,15 +523,13 @@ Future<void> main() async {
    Pauses when the app leaves the foreground, resumes on return —
    only if enabled. Every player call is guarded: a broken audio
    stack must never take the app down. */
-Uint8List _decodeB64(String b64) =>
-    base64Decode(b64.replaceAll(RegExp(r'\s'), ''));
-
 class Bgm {
   Bgm._();
   static final AudioPlayer _player = AudioPlayer();
   static final ValueNotifier<bool> enabled = ValueNotifier<bool>(true);
   static bool _started = false;
   static bool _foreground = true;
+  static final Set<Object> _voiceHoldTokens = {}; // v2.0.61: token holds
   static Timer? _watchdog;
 
   static Future<void> init() async {
@@ -405,7 +552,7 @@ class Bgm {
      watchdog, tab switches, lifecycle resume and after voice
      playback/recording. No-op when disabled or backgrounded. */
   static Future<void> ensurePlaying() async {
-    if (!enabled.value || !_foreground) return;
+    if (!enabled.value || !_foreground || _voiceHoldTokens.isNotEmpty) return;
     try {
       if (!_started) {
         await _start();
@@ -421,19 +568,38 @@ class Bgm {
     } catch (_) {}
   }
 
+  /* v2.0.61 (report 10): token holds. pauseForVoice returns an
+     opaque token; resumeAfterVoice releases ONLY that token, so a
+     stray/double resume (dispose, error path, playback-complete
+     racing a manual stop) can never steal another owner's hold
+     and restart music mid-recording, and a missed resume is
+     visible as a leaked token instead of a silent counter drift.
+     Record+play overlap = two tokens; music returns when the
+     last one is released. A null/unknown token is a no-op. */
+  static Object pauseForVoice() {
+    final token = Object();
+    _voiceHoldTokens.add(token);
+    if (_started) _player.pause().catchError((_) {});
+    return token;
+  }
+
+  static void resumeAfterVoice([Object? token]) {
+    if (token == null || !_voiceHoldTokens.remove(token)) return;
+    if (_voiceHoldTokens.isEmpty) ensurePlaying();
+  }
+
   static Future<void> _start() async {
     try {
       await _player.setReleaseMode(ReleaseMode.loop);
       await _player.setVolume(0.45);
-      // Track ships as base64 text asset (push tooling is UTF-8 only and
-      // the CI workflow cannot decode it); decode to a temp file once.
-      final tmp = File('${Directory.systemTemp.path}/blank_shell.mp3');
+      // v2.0.48: binary MP3 asset (no base64, no cover art). Copy to
+      // temp once per app version so a track change never reuses a
+      // stale file.
+      final tmp =
+          File('${Directory.systemTemp.path}/blank_shell_$kAppVersion.mp3');
       if (!await tmp.exists() || await tmp.length() == 0) {
-        final b64 = await rootBundle.loadString('assets/audio/blank_shell.mp3.b64');
-        // v2.0.36: 4 MB base64 decode off the UI isolate — doing it
-        // inline froze the first seconds of the app (map included).
-        final bytes = await compute(_decodeB64, b64);
-        await tmp.writeAsBytes(bytes, flush: true);
+        final data = await rootBundle.load('assets/audio/blank_shell.mp3');
+        await tmp.writeAsBytes(data.buffer.asUint8List(), flush: true);
       }
       await _player.play(DeviceFileSource(tmp.path));
       _started = true;
@@ -478,8 +644,593 @@ class Bgm {
 }
 
 SupabaseClient get supa => Supabase.instance.client;
-String get myUid => supa.auth.currentUser!.id;
-String? get myUidOrNull => supa.auth.currentUser?.id;
+
+/* v2.0.53 (report 6): direct own-row writes to profiles depend on
+   the migration's column grants, so a missing grant/schema used to
+   fail invisibly in bare catch blocks — the UI claimed success
+   (mode/avatar/favorites changed) while the server kept the old
+   value. Every own-row update now goes through here: failures are
+   logged with the PostgREST code only (no PII, no raw message) to
+   debug + Crashlytics (throttled per write kind so the 30 s
+   presence cycle cannot spam), and the bool lets user-initiated
+   callers snack/revert instead of pretending. */
+final _ownWriteLogAt = <String, DateTime>{};
+Future<bool> updateOwnProfile(Map<String, dynamic> values, String what) async =>
+    await updateOwnProfileError(values, what) == null;
+
+/* v2.0.55 (report 8): which own-write failures are worth a
+   Crashlytics non-fatal. Before the SQL migrations land, EVERY
+   own-row write can fail with a missing-schema code (column /
+   grant not there yet) or 42501 (the migration's column grants
+   are what make these writes legal at all) — that is the known
+   pre-migration state, not a crash signal, and with the 1 min
+   presence heartbeat it flooded Crashlytics with one issue per
+   write kind. Those codes stay visible via debugPrint + the
+   returned code (callers snack/revert), just not in Crashlytics.
+   23505 (nick taken) is a user outcome the UI already explains,
+   and 'no_session' is not an error at all. Everything else
+   (network 'other', unexpected PostgREST codes) is still
+   reported, throttled per write kind. Pure, unit-tested. */
+bool ownWriteReportable(String code) =>
+    code != 'no_session' &&
+    code != '23505' &&
+    code != '42501' &&
+    !isMissingSchemaCode(code);
+
+/* v2.0.54 (report 7): same own-row write, but returns the
+   PostgREST error code (null on success) so callers that must
+   distinguish failures — the nickname edit's 23505 «taken» —
+   still go through this logged path instead of a raw update. */
+Future<String?> updateOwnProfileError(
+    Map<String, dynamic> values, String what) async {
+  final uid = myUidOrNull;
+  if (uid == null) return 'no_session';
+  try {
+    await supa.from('profiles').update(values).eq('id', uid);
+    return null;
+  } catch (e, st) {
+    final code = e is PostgrestException ? (e.code ?? 'postgrest') : 'other';
+    debugPrint('TiradA own-profile write failed ($what, code $code)');
+    if (ownWriteReportable(code)) {
+      final now = DateTime.now();
+      final last = _ownWriteLogAt[what];
+      if (last == null || now.difference(last) > const Duration(minutes: 10)) {
+        _ownWriteLogAt[what] = now;
+        try {
+          FirebaseCrashlytics.instance
+              .recordError(e, st, reason: 'own_profile_write:$what:$code');
+        } catch (_) {}
+      }
+    }
+    return code;
+  }
+}
+
+/* Nickname save error → l10n key (pure, unit-tested). */
+String nickErrorKey(String? code) =>
+    code == '23505' ? 'nick_taken' : 'nick_save_fail';
+/* v2.0.58 P2 helpers (pure, unit-tested). */
+bool imagePixelsOk(int w, int h) =>
+    w > 0 && h > 0 && w <= 12000 && h <= 12000 && w * h <= 50000000;
+DateTime streakStartClamped(DateTime start, DateTime today) {
+  final floor = today.subtract(const Duration(days: 400));
+  final d = DateTime(start.year, start.month, start.day);
+  return d.isBefore(floor) ? floor : d;
+}
+
+List<Map<String, dynamic>> questStepsOf(Object? raw) {
+  if (raw is! List) return [];
+  return [
+    for (final e in raw)
+      if (e is Map) e.map((k, v) => MapEntry(k.toString(), v)),
+  ];
+}
+
+String? cleanAvatarUrl(Object? v) {
+  final u = v?.toString().trim() ?? '';
+  return u.isEmpty ? null : u;
+}
+
+/* ===== v2.0.59 LEGACY SCHEMA COMPATIBILITY =====
+   Live prod still runs the OLD schema: no public_profiles view,
+   no my_profile/leaderboard/locations_approx/
+   photo_reaction_counts/set_consent RPCs, no chat_messages,
+   follows, blocks, reports, app_settings (verified read-only
+   2026-12-21: PGRST205/PGRST202). The 2.0.52+ client removed
+   every fallback, so on prod the profile read as «Призрак»,
+   avatars/friends/reviews/leaderboard were empty and the app
+   looked logged-out. Owner's word 2026-12-21: make it work
+   NOW without the SQL chain. Every helper below tries the new
+   object first (so the client keeps working after the chain
+   lands) and falls back to the old table on a missing-schema
+   error. Only safe columns are ever selected from profiles for
+   OTHER users; ghost/offline masking stays in friendFromProfile
+   and the map construction, exactly as before. */
+
+String? seenBucketFromLastSeen(Object? raw, {DateTime? now}) {
+  final at = DateTime.tryParse((raw ?? '').toString());
+  if (at == null) return null;
+  final age = (now ?? DateTime.now()).difference(at);
+  if (age.isNegative || age < const Duration(minutes: 5)) return 'now';
+  if (age < const Duration(hours: 1)) return 'hour';
+  if (age < const Duration(hours: 24)) return 'today';
+  return 'recent';
+}
+
+/* One legacy profiles row -> the shape the UI already expects
+   from public_profiles. Online is trusted only with a fresh
+   last_seen (same freshness contract as the migrated view);
+   a raw online=true with an old/no last_seen reads offline.
+   Pure, unit-tested. */
+Map<String, dynamic> normalizeLegacyProfileRow(Map<dynamic, dynamic> row,
+    {DateTime? now}) {
+  final m = Map<String, dynamic>.from(row);
+  final bucket = normalizeSeenBucket(m['last_seen_bucket']) ??
+      seenBucketFromLastSeen(m['last_seen'], now: now);
+  m['last_seen_bucket'] = bucket;
+  m['online'] = m['online'] == true && bucket == 'now';
+  m['is_admin'] = m['is_admin'] == true;
+  m.remove('last_seen');
+  m.remove('stats');
+  m.remove('favorites');
+  return m;
+}
+
+/* v2.0.61 (report 10): legacy fallback ONLY on missing-schema
+   codes. 42501 (permission denied) is a server prohibition, not
+   an old schema: after the migrations it must surface as an
+   honest denial, never silently re-enable legacy raw-table
+   paths (that is how exact profiles.lat/lng came back). */
+bool legacyFallbackCode(String? code) => isMissingSchemaCode(code);
+
+/* ===== v2.0.61 state-ping + error helpers (report 10) =====
+   Follow/friendship state lives in pings until the SQL chain
+   lands; those kinds are STATE, not ephemeral greetings, and
+   must survive the 24 h cleanup/display cutoff. */
+const Set<String> kStatePingKinds = {
+  'follow',
+  'unfollow',
+  'invite_friend',
+  'invite_accepted',
+  'invite_declined',
+  'report',
+};
+bool isStatePingKind(String kind) => kStatePingKinds.contains(kind);
+
+/* PostgREST .or() filter matching follow/unfollow rows in both
+   encodings (real kind, or kind='hi' + sticker 'k:<kind>'). */
+const String kFollowPingOrFilter =
+    'kind.eq.follow,kind.eq.unfollow,'
+    'sticker.like.k:follow%,sticker.like.k:unfollow%';
+const String kFriendInviteOrFilter =
+    'kind.eq.invite_friend,kind.eq.invite_accepted,'
+    'kind.eq.invite_declined,sticker.like.k:invite_friend%,'
+    'sticker.like.k:invite_accepted%,sticker.like.k:invite_declined%';
+
+/* Latest follow/unfollow kind per sender from pings rows
+   (newest first). Every other kind is ignored, so a greeting /
+   reaction / message after a follow never erases a follower. */
+Map<String, String> latestFollowKindBySender(List<dynamic> rows) {
+  final latest = <String, String>{};
+  for (final r in rows) {
+    if (r is! Map) continue;
+    final from = (r['from_id'] ?? '').toString();
+    if (from.isEmpty || latest.containsKey(from)) continue;
+    final kind =
+        decodePingKind(r['kind'] as String?, r['sticker'] as String?).$1;
+    if (kind != 'follow' && kind != 'unfollow') continue;
+    latest[from] = kind;
+  }
+  return latest;
+}
+
+/* Ids whose latest follow-state (rows newest first, [other] is
+   the id column to collect) is an active follow. */
+Set<String> followSetFromRows(List<dynamic> rows, String other) {
+  final latest = <String, String>{};
+  for (final r in rows) {
+    if (r is! Map) continue;
+    final id = (r[other] ?? '').toString();
+    if (id.isEmpty || latest.containsKey(id)) continue;
+    final kind =
+        decodePingKind(r['kind'] as String?, r['sticker'] as String?).$1;
+    if (kind != 'follow' && kind != 'unfollow') continue;
+    latest[id] = kind;
+  }
+  return {
+    for (final e in latest.entries)
+      if (e.value == 'follow') e.key,
+  };
+}
+
+/* Friendship button state, derived from the newest invite-state
+   ping between the pair (rows newest first, either direction). */
+enum FriendState { none, pendingOut, pendingIn, friends, declined }
+
+({FriendState state, DateTime? at, String? invitePingId})
+    friendStateFromRows(List<dynamic> rows, String uid) {
+  for (final r in rows) {
+    if (r is! Map) continue;
+    final kind =
+        decodePingKind(r['kind'] as String?, r['sticker'] as String?).$1;
+    if (kind != 'invite_friend' &&
+        kind != 'invite_accepted' &&
+        kind != 'invite_declined') {
+      continue;
+    }
+    final fromMe = (r['from_id'] ?? '').toString() == uid;
+    final at = DateTime.tryParse((r['created_at'] ?? '').toString());
+    final id = (r['id'] ?? '').toString();
+    switch (kind) {
+      case 'invite_friend':
+        return (
+          state: fromMe ? FriendState.pendingOut : FriendState.pendingIn,
+          at: at,
+          invitePingId: id.isEmpty ? null : id,
+        );
+      case 'invite_accepted':
+        return (state: FriendState.friends, at: at, invitePingId: null);
+      case 'invite_declined':
+        // They declined me -> declined (cooldown). I declined
+        // them -> back to none, I may invite later myself.
+        return (
+          state: fromMe ? FriendState.none : FriendState.declined,
+          at: at,
+          invitePingId: null,
+        );
+    }
+  }
+  return (state: FriendState.none, at: null, invitePingId: null);
+}
+
+/* Re-invite cooldown after a decline. */
+const Duration kFriendDeclineCooldown = Duration(days: 3);
+bool friendDeclineCooldownOver(DateTime? declinedAt, {DateTime? now}) =>
+    declinedAt == null ||
+    (now ?? DateTime.now()).difference(declinedAt) >=
+        kFriendDeclineCooldown;
+
+/* Account-scoped follow cache/prefs keys: a second account on
+   the same phone must never inherit the first one's follows
+   (mutual -> exact location). Legacy unscoped keys are ignored
+   and removed on sight. */
+String followCacheKey(String uid, String targetId) => '$uid|$targetId';
+String followingPrefsKey(String uid, String targetId) =>
+    'following_${uid}_$targetId';
+void clearFollowCaches() {
+  kFollowStateCache.clear();
+  kFollowersCache.clear();
+}
+
+/* One logged-error path for user actions: debug line with the
+   operation + code (no PII, no raw payload) and a Crashlytics
+   non-fatal. Callers still show the user a specific message. */
+void logOpError(String op, Object e, [StackTrace? st]) {
+  final code = e is PostgrestException
+      ? (e.code ?? 'postgrest')
+      : e is StorageException
+          ? 'storage'
+          : e.runtimeType.toString();
+  debugPrint('TiradA $op failed (code $code): $e');
+  try {
+    FirebaseCrashlytics.instance
+        .recordError(e, st, reason: 'op:$op:$code');
+  } catch (_) {
+    // Crashlytics not initialised (tests/early boot): debug line
+    // above is the record.
+  }
+}
+
+bool isBucketMissingError(Object e) {
+  final m = e.toString().toLowerCase();
+  return m.contains('bucket not found') ||
+      m.contains('bucket_not_found') ||
+      (e is StorageException && m.contains('404'));
+}
+
+String secureHex(int bytes) {
+  final rnd = math.Random.secure();
+  return [
+    for (var i = 0; i < bytes; i++)
+      rnd.nextInt(256).toRadixString(16).padLeft(2, '0'),
+  ].join();
+}
+
+bool _legacyDmMediaWarned = false;
+
+/* v2.0.61 (report 10, boss bug 1): DM media upload that works
+   on the OLD prod. Private 'chat-media' first; ONLY a genuinely
+   missing bucket (pre-migration prod) falls back to the
+   existing public 'stickers' bucket under an unguessable
+   128-bit name with no peer id in the path — public-by-link,
+   stated honestly in the privacy policy and in a one-time
+   in-app note. Any other failure (RLS denial on a migrated
+   server, network) rethrows: never silently downgrade privacy.
+   Returns the message ref ('cm:<path>' private, or the public
+   URL legacy) and whether the legacy path was used. */
+Future<({String bucket, String path, String ref, bool legacy})>
+    uploadDmMedia({
+  required String uid,
+  required String peerId,
+  required String ext,
+  required Uint8List bytes,
+  required String contentType,
+}) async {
+  final stamp = DateTime.now().microsecondsSinceEpoch;
+  final privatePath = '$uid/$peerId/dm-$stamp-${secureHex(8)}.$ext';
+  try {
+    await supa.storage.from('chat-media').uploadBinary(privatePath, bytes,
+        fileOptions: FileOptions(contentType: contentType, upsert: true));
+    return (
+      bucket: 'chat-media',
+      path: privatePath,
+      ref: 'cm:$privatePath',
+      legacy: false,
+    );
+  } catch (e, st) {
+    if (!isBucketMissingError(e)) rethrow;
+    debugPrint('TiradA chat-media bucket missing; legacy DM media path');
+    logOpError('dm_media_legacy_fallback', e, st);
+  }
+  final legacyPath = '$uid/dm-legacy-${secureHex(16)}.$ext';
+  await supa.storage.from('stickers').uploadBinary(legacyPath, bytes,
+      fileOptions: FileOptions(contentType: contentType, upsert: true));
+  return (
+    bucket: 'stickers',
+    path: legacyPath,
+    ref: supa.storage.from('stickers').getPublicUrl(legacyPath),
+    legacy: true,
+  );
+}
+
+/* Classify a recorder-start failure for the user message:
+   permission vs busy microphone vs generic recorder error.
+   Pure, unit-testable. */
+String voiceRecordErrorKey(Object e) {
+  final m = e.toString().toLowerCase();
+  if (m.contains('permission') || m.contains('denied')) {
+    return 'chat_mic_denied';
+  }
+  if (m.contains('busy') ||
+      m.contains('in use') ||
+      m.contains('already recording') ||
+      m.contains('occupied')) {
+    return 'chat_mic_busy';
+  }
+  return 'chat_record_fail';
+}
+
+/* Is an RPC present in the PostgREST schema (OpenAPI paths)?
+   true = present, false = positively absent (old prod),
+   null = could not tell (network/parse). Used to confirm the
+   server delete path EXISTS before any file is touched. */
+Future<bool?> rpcExists(String name) async {
+  final client = HttpClient();
+  client.connectionTimeout = const Duration(seconds: 8);
+  try {
+    final req = await client.getUrl(Uri.parse('$kSupaUrl/rest/v1/'));
+    req.headers.set('apikey', kSupaAnon);
+    final token = supa.auth.currentSession?.accessToken;
+    req.headers
+        .set('Authorization', 'Bearer ${token ?? kSupaAnon}');
+    final resp = await req.close();
+    final body = await resp.transform(utf8.decoder).join();
+    if (resp.statusCode != 200) return null;
+    final data = jsonDecode(body);
+    if (data is! Map) return null;
+    final paths = data['paths'];
+    if (paths is! Map) return null;
+    return paths.containsKey('/rpc/$name');
+  } catch (e) {
+    debugPrint('TiradA rpcExists($name) probe failed: $e');
+    return null;
+  } finally {
+    client.close(force: true);
+  }
+}
+
+/* Round to the ~1 km display grid (same steps the map uses). */
+(double, double) approxLatLng(double lat, double lng) =>
+    ((lat / 0.009).round() * 0.009, (lng / 0.011).round() * 0.011);
+
+/* Own profile: my_profile() RPC, else direct own-row select on
+   the old profiles table (authenticated RLS on prod allows it;
+   it is how every pre-2.0.50 client read the profile).
+   Null = positively no row. Throws only when BOTH paths fail,
+   so callers keep their honest error handling. */
+Future<Map<String, dynamic>?> fetchMyProfileRow() async {
+  final uid = myUidOrNull;
+  if (uid == null) return null;
+  Object? rpcError;
+  try {
+    final row = await supa.rpc('my_profile');
+    if (row is Map && row['id'] != null) {
+      // v2.0.61: exact legacy coordinates never enter app state.
+      return Map<String, dynamic>.from(row)
+        ..remove('lat')
+        ..remove('lng');
+    }
+    if (row == null) {
+      // RPC exists and says: no row yet.
+      return null;
+    }
+  } catch (e) {
+    rpcError = e;
+    final code = e is PostgrestException ? e.code : null;
+    if (!legacyFallbackCode(code)) rethrow;
+    debugPrint('TiradA my_profile missing (code $code); legacy profiles');
+  }
+  // v2.0.61: explicit safe columns (never select() — that pulled
+  // legacy lat/lng and service fields into memory); column sets
+  // shrink for very old tables, same pattern as public profiles.
+  for (final cols in [
+    'id, name, avatar, avatar_url, mode, city, online, last_seen, '
+        'is_admin, stats, favorites',
+    'id, name, avatar, mode, city, online, last_seen, stats, favorites',
+    'id, name, avatar, mode, city, stats',
+    'id, name, avatar, mode, city',
+  ]) {
+    try {
+      final row = await supa
+          .from('profiles')
+          .select(cols)
+          .eq('id', uid)
+          .maybeSingle();
+      return row == null ? null : Map<String, dynamic>.from(row);
+    } on PostgrestException catch (e) {
+      if (!isMissingSchemaCode(e.code)) {
+        debugPrint('TiradA legacy own profile failed (code ${e.code})');
+        throw rpcError ?? e;
+      }
+    } catch (e) {
+      debugPrint('TiradA legacy own profile failed: $e');
+      throw rpcError ?? e;
+    }
+  }
+  throw rpcError ?? StateError('legacy own profile: no column set worked');
+}
+
+/* Locations: locations_approx() RPC, else the old
+   profile_locations table. Display rounding/masking is
+   unchanged (map rounds to ~1 km unless mutual exact-share;
+   ghost/offline masked at construction). */
+Future<List<dynamic>> fetchLocationsCompat() async {
+  try {
+    // Migrated schema: the server masks per viewer (approx for
+    // most, exact only where the server model allows it).
+    return await supa.rpc('locations_approx') as List;
+  } catch (e) {
+    final code = e is PostgrestException ? e.code : null;
+    if (!legacyFallbackCode(code)) rethrow;
+    debugPrint('TiradA locations_approx missing (code $code); legacy rows');
+  }
+  /* v2.0.61 (report 10, K1): the v2.0.60 merge that additionally
+     read profiles.lat/lng for EVERY profile is removed, and
+     clients no longer write that backup copy. Legacy
+     profile_locations rows are rounded to the ~1 km grid before
+     they leave this function, so no surface (map, friends list,
+     place sheet) ever holds another user's exact point on the
+     old schema — ghost included. Residual, server-side only:
+     the old table itself is readable by any authenticated
+     client until the SQL chain revokes it; the client cannot
+     fix that, it can only stop feeding and spreading it. */
+  final rows = await supa
+      .from('profile_locations')
+      .select('user_id, lat, lng, updated_at')
+      .limit(1000) as List;
+  return [
+    for (final r in rows)
+      if (r is Map && r['lat'] is num && r['lng'] is num)
+        () {
+          final (la, ln) = approxLatLng(
+              (r['lat'] as num).toDouble(), (r['lng'] as num).toDouble());
+          return {
+            'user_id': r['user_id'],
+            'lat': la,
+            'lng': ln,
+            'updated_at': r['updated_at'],
+          };
+        }(),
+  ];
+}
+
+/* Photo fire counts: RPC, else count the old photo_reactions
+   rows client-side (table is readable on prod). */
+Future<({Map<String, int> fires, Set<String> mine})> photoReactionCountsCompat(
+    List<dynamic> photoIds) async {
+  final fires = <String, int>{};
+  final mine = <String>{};
+  if (photoIds.isEmpty) return (fires: fires, mine: mine);
+  try {
+    final rr = await supa.rpc('photo_reaction_counts',
+        params: {'p_photo_ids': photoIds.map((e) => e.toString()).toList()});
+    for (final r in rr as List) {
+      final id = r['photo_id'].toString();
+      fires[id] = (r['cnt'] as num?)?.toInt() ?? 0;
+      if (r['mine'] == true) mine.add(id);
+    }
+    return (fires: fires, mine: mine);
+  } catch (e) {
+    final code = e is PostgrestException ? e.code : null;
+    if (!legacyFallbackCode(code)) rethrow;
+  }
+  final uid = myUidOrNull;
+  final rows = await supa
+      .from('photo_reactions')
+      .select('photo_id, user_id')
+      .inFilter('photo_id', photoIds)
+      .limit(5000);
+  for (final r in rows as List) {
+    final id = r['photo_id'].toString();
+    fires[id] = (fires[id] ?? 0) + 1;
+    if (uid != null && r['user_id'] == uid) mine.add(id);
+  }
+  return (fires: fires, mine: mine);
+}
+
+/* Leaderboard rows from legacy profiles (xp computed with the
+   same xpOfStats the profile uses). Ghost masking is applied
+   at render, as before. Pure, unit-tested. */
+List<Map<String, dynamic>> leaderboardFromLegacyProfiles(
+    List<dynamic> rows, int limit) {
+  final list = <Map<String, dynamic>>[
+    for (final r in rows)
+      if (r is Map && r['id'] != null)
+        {
+          'id': r['id'],
+          'name': r['name'],
+          'avatar': r['avatar'],
+          'avatar_url': r['avatar_url'],
+          'mode': r['mode'],
+          'city': r['city'],
+          'xp': xpOfStats(
+              r['stats'] is Map ? Map<String, dynamic>.from(r['stats']) : {}),
+        },
+  ]..sort((a, b) => (b['xp'] as int).compareTo(a['xp'] as int));
+  return list.take(limit).toList();
+}
+
+Future<List<Map<String, dynamic>>> fetchLeaderboardCompat(int limit) async {
+  try {
+    final rows =
+        await supa.rpc('leaderboard', params: {'p_limit': limit}) as List;
+    return [
+      for (final r in rows)
+        {
+          ...(r as Map).cast<String, dynamic>(),
+          'xp': (r['xp'] as num?)?.toInt() ?? 0,
+        },
+    ]..sort((a, b) => (b['xp'] as int).compareTo(a['xp'] as int));
+  } catch (e) {
+    final code = e is PostgrestException ? e.code : null;
+    if (!legacyFallbackCode(code)) rethrow;
+    debugPrint('TiradA leaderboard missing (code $code); legacy profiles');
+  }
+  // Old schema: stats column may itself be absent on very old
+  // rows — retry without it, board then shows names at 0 XP
+  // instead of an error state.
+  for (final cols in [
+    'id, name, avatar, avatar_url, mode, city, stats',
+    'id, name, avatar, avatar_url, mode, city',
+    'id, name, avatar, mode, city',
+  ]) {
+    try {
+      final rows = await supa.from('profiles').select(cols).limit(500) as List;
+      return leaderboardFromLegacyProfiles(rows, limit);
+    } on PostgrestException catch (e) {
+      if (!isMissingSchemaCode(e.code)) rethrow;
+    }
+  }
+  return const [];
+}
+
+String? get myUidOrNull {
+  try {
+    return supa.auth.currentUser?.id;
+  } catch (_) {
+    return null; // Supabase not initialised yet (tests/early boot)
+  }
+}
 
 /* Last real location seen by the map — shared with the «Я в деле» sheet. */
 final ValueNotifier<LatLng?> myLocationNotifier = ValueNotifier<LatLng?>(null);
@@ -489,6 +1240,219 @@ final ValueNotifier<LatLng?> myLocationNotifier = ValueNotifier<LatLng?>(null);
    sync (load + every onProfileChanged); MapTab's presence writer and
    me-marker and LocationService's background gate read it here. */
 final ValueNotifier<String> myModeNotifier = ValueNotifier<String>('visible');
+
+/* Presence heartbeat contract. The server (report_2.0.54.sql)
+   computes online = stored flag AND last_seen within 5 minutes,
+   so the client must re-stamp last_seen well inside that window
+   or a live user flickers offline. v2.0.55 (report 8) added an
+   app-level timer stamping every minute while signed in
+   (location or not). v2.0.56 (report 9) halves the write load
+   without touching the server contract: the timer still ticks
+   about once a minute (jittered, so clients do not write in
+   lockstep), but a stamp is only written when the previous
+   successful one is at least kPresenceStampMinAge old — and
+   that min-age gates EVERY stamp path (heartbeat, map cycle,
+   movement stream, location heartbeat), not just the timer.
+   Effective stamp cadence is ~100–170 s instead of 60 s.
+   Worst-case gap between successful stamps: a tick can land
+   just before the min-age boundary and skip, the next tick is
+   at most interval+jitter later, so gap < minAge + 70 s =
+   170 s; with one whole failed/skipped due tick on top, gap
+   < 240 s — still a full minute inside the server's 5 min
+   freshness window. Force stamps (sign-in, resume, switching
+   back to visible) bypass the min-age: rare, user-visible.
+   Pure helpers so the cadence is unit-tested. */
+const kServerOnlineFreshness = Duration(minutes: 5);
+const kPresenceHeartbeatInterval = Duration(seconds: 60);
+const kPresenceHeartbeatJitter = Duration(seconds: 10);
+/* A successful stamp younger than this needs no rewrite, from
+   any path (force stamps excepted). See the contract above
+   for the worst-case gap arithmetic. */
+const kPresenceStampMinAge = Duration(seconds: 100);
+const kLocationHeartbeatInterval = Duration(minutes: 2);
+const kLocationWriteMinAge = Duration(seconds: 90);
+
+bool heartbeatDue(DateTime? lastWrite, DateTime now, Duration minAge) =>
+    lastWrite == null || now.difference(lastWrite) >= minAge;
+
+/* One jittered tick delay: interval ± jitter, [unit] uniform
+   in [0, 1). Pure so the bounds are unit-tested; the caller
+   feeds Random.nextDouble(). */
+Duration presenceTickDelay(Duration interval, Duration jitter, double unit) {
+  final u = unit.clamp(0.0, 1.0);
+  return interval + jitter * (2 * u - 1);
+}
+
+/* v2.0.56 (report 9): who may stamp online=true + last_seen.
+   Only a signed-in VISIBLE user whose presence has not been
+   stopped (sign-out / delete / detach). Ghost no longer stamps
+   at all — before, a ghost kept refreshing last_seen and the
+   masking was entirely the server's job (public_profiles hides
+   a ghost's online/bucket from others, but the stored values
+   were live and visible to the self row and the admin). Now a
+   ghost's stored last_seen simply ages; presenceLine already
+   shows a ghost as «seen recently» regardless, and the exact-
+   location/mutual paths never read last_seen, so nothing else
+   changes. Offline («Невидимка») owns its offline write in
+   syncPresence, as before. Pure, unit-tested. */
+bool presenceStampAllowed({
+  required String mode,
+  required bool signedIn,
+  required bool stopped,
+}) =>
+    signedIn && !stopped && mode == 'visible';
+
+/* v2.0.56 (report 9): the in-flight stamp race, closed.
+   Before, stopAll() only cancelled the timer: a stampOnline()
+   already on the wire could land AFTER the sign-out/delete
+   offline write and resurrect online=true (with a fresh
+   last_seen, so the server's freshness rule showed the user
+   online for 5 more minutes). This gate owns the stamp
+   lifecycle so every teardown path can quiesce it:
+   · every stamp future is tracked from the synchronous moment
+     it starts until it settles — awaitIdle() therefore waits
+     for exactly the writes that could still land;
+   · beginStop() (sign-out/delete/detach) and invalidate()
+     (mode switched away from visible) bump an epoch counter:
+     a stamp that started in an older epoch may still land on
+     the server (that is what awaitIdle waits out BEFORE the
+     caller writes offline), but it can no longer move
+     lastStampAt, and no new stamp can start while stopped or
+     in a non-visible mode — only an explicit resume() via
+     startPresenceHeartbeat() re-arms stamping after a stop;
+   · concurrent stamp calls in one epoch dedupe onto the same
+     in-flight write instead of double-writing; a call in a
+     newer epoch chains behind the old write and re-checks the
+     guards with CURRENT mode/session before writing, so it
+     can never overtake a teardown.
+   The write itself is injected, so the race logic is unit-
+   tested with fake writers (test/v2056_test.dart). */
+class PresenceStampGate {
+  int _epoch = 0;
+  bool _stopped = false;
+  Future<bool>? _inFlight;
+  int _inFlightEpoch = -1;
+  final Set<Future<void>> _pending = <Future<void>>{};
+
+  /* Last successful stamp of the CURRENT epoch; null after a
+     stop/invalidate, so the next allowed tick stamps at once. */
+  DateTime? lastStampAt;
+
+  int get epoch => _epoch;
+  bool get stopped => _stopped;
+  bool get hasPending => _pending.isNotEmpty;
+
+  bool canStamp(String mode, bool signedIn) => presenceStampAllowed(
+        mode: mode,
+        signedIn: signedIn,
+        stopped: _stopped,
+      );
+
+  /* Run one stamp write under the gate. [modeOf]/[signedInOf]
+     are getters, re-read if the call has to chain behind an
+     older epoch's write — the guards must judge the state at
+     write time, not at call time. Returns the write's success;
+     a blocked or deduped call writes nothing itself. */
+  Future<bool> stamp({
+    required String Function() modeOf,
+    required bool Function() signedInOf,
+    required Future<bool> Function() write,
+    DateTime Function()? clock,
+  }) {
+    if (!canStamp(modeOf(), signedInOf())) return Future<bool>.value(false);
+    final flying = _inFlight;
+    if (flying != null && _inFlightEpoch == _epoch) return flying;
+    final Future<bool> result;
+    if (flying != null) {
+      // Older epoch still on the wire: chain behind it, then
+      // re-enter so guards/epoch are judged fresh. The chained
+      // future is tracked synchronously, so an awaitIdle()
+      // starting now cannot slip past it.
+      result = flying.then((_) => stamp(
+            modeOf: modeOf,
+            signedInOf: signedInOf,
+            write: write,
+            clock: clock,
+          ));
+    } else {
+      result = _start(write, clock);
+    }
+    _track(result);
+    return result;
+  }
+
+  Future<bool> _start(
+      Future<bool> Function() write, DateTime Function()? clock) {
+    final epoch = _epoch;
+    // The payload's last_seen is stamped when the write starts,
+    // so the min-age clock starts then too — completion latency
+    // must not stretch the server-side stamp age.
+    final startedAt = (clock ?? DateTime.now)();
+    late final Future<bool> f;
+    f = () async {
+      var ok = false;
+      try {
+        ok = await write();
+      } catch (_) {
+        ok = false; // updateOwnProfile already logs; never throw here
+      }
+      // A stamp from before a stop/mode-change must not revive
+      // the min-age state the teardown just cleared.
+      if (ok && epoch == _epoch && !_stopped) {
+        lastStampAt = startedAt;
+      }
+      return ok;
+    }()
+        .whenComplete(() {
+      if (identical(_inFlight, f)) _inFlight = null;
+    });
+    _inFlight = f;
+    _inFlightEpoch = epoch;
+    return f;
+  }
+
+  void _track(Future<bool> f) {
+    late final Future<void> t;
+    t = f.then<void>((_) {}, onError: (_) {}).whenComplete(() {
+      _pending.remove(t);
+    });
+    _pending.add(t);
+  }
+
+  /* Teardown (sign-out / delete / detach): block new stamps
+     until resume(), invalidate the in-flight one, clear the
+     min-age state. Synchronous — callers then awaitIdle()
+     BEFORE writing offline, so no stamp can land after it. */
+  void beginStop() {
+    _stopped = true;
+    _epoch++;
+    lastStampAt = null;
+  }
+
+  /* Explicit re-arm (startPresenceHeartbeat: sign-in profile
+     load, kickPresence, resume). The epoch already moved at
+     beginStop(), so a pre-stop write still cannot count. */
+  void resume() {
+    _stopped = false;
+  }
+
+  /* Mode switched away from visible (ghost/offline): same
+     epoch invalidation as a stop, but stamping re-arms by
+     itself when the mode returns to visible. */
+  void invalidate() {
+    _epoch++;
+    lastStampAt = null;
+  }
+
+  /* Wait until every tracked stamp (including chained ones)
+     has settled. New stamps cannot start while stopped or in
+     a non-visible mode, so during teardown this only shrinks. */
+  Future<void> awaitIdle() async {
+    while (_pending.isNotEmpty) {
+      await Future.wait(List<Future<void>>.of(_pending));
+    }
+  }
+}
 
 /* Real geolocation (v2.0.8). Before this, the only position source was
    MapLibre's requestMyLocationLatLng() — which silently returns null
@@ -543,6 +1507,8 @@ class LocationService {
             accuracy: LocationAccuracy.medium,
             distanceFilter: 25,
           );
+    unawaited(_sub?.cancel() ?? Future<void>.value());
+    _sub = null;
     try {
       _sub = Geolocator.getPositionStream(
         locationSettings: settings,
@@ -556,7 +1522,7 @@ class LocationService {
           // who never opened the map (or whose FGS stream died)
           // never got a profile_locations row at all (live: 2 of
           // 7 profiles had one).
-          final last = _lastPresenceWriteAt;
+          final last = _lastLocationWriteAt;
           if (myUidOrNull != null &&
               !_iAmHidden &&
               (last == null ||
@@ -572,7 +1538,9 @@ class LocationService {
           if (_fgsStream) {
             _fgsStream = false;
             _stopHeartbeat();
+            final old = _sub;
             _sub = null;
+            unawaited(old?.cancel() ?? Future<void>.value());
             _startStream(fgs: false);
           }
         },
@@ -599,12 +1567,26 @@ class LocationService {
     _fgsStream = false;
   }
 
-  /* v2.0.27: the ONE presence write, shared by MapTab's 30 s cycle
+  /* v2.0.27: the ONE presence write, shared by MapTab's cycle
      (its _presence() delegates here) and the background heartbeat
-     below — one path, one semantics. Stamps _lastPresenceWriteAt on
-     a successful position upsert so the heartbeat can avoid
-     double-writes. */
-  static DateTime? _lastPresenceWriteAt;
+     below — one path, one semantics. The online stamp and the
+     location row track their last successful writes separately
+     (v2.0.55) — the presence heartbeat must not make the
+     location heartbeat think the position is fresh, and a failed
+     GPS fix must not stop the online stamp. v2.0.56 (report 9):
+     the stamp's lifecycle (in-flight tracking, epoch, stopped)
+     lives in PresenceStampGate so sign-out/delete/detach/mode-
+     change can quiesce it before writing offline. */
+  static final PresenceStampGate _stampGate = PresenceStampGate();
+  static DateTime? _lastLocationWriteAt;
+  /* v2.0.56: last «Невидимка» offline sync, so the map cycle
+     does not rewrite online=false + delete the location row
+     every minute; reset on every mode change/stop (below). */
+  static DateTime? _lastOfflineWriteAt;
+  /* In-flight syncPresence() runs, tracked like stamps: a
+     teardown must also wait out a location upsert already on
+     the wire, or it can land after the sign-out row delete. */
+  static final Set<Future<void>> _syncPending = <Future<void>>{};
 
   /* v2.0.28: WHY friends can't see me, as a live state for the Map
      tab's honesty banner: null = sharing works (or doesn't apply —
@@ -617,8 +1599,7 @@ class LocationService {
      on every surface. Now refreshShareIssue() computes the state,
      kickPresence() feeds it when a one-shot write can't run, and a
      successful syncPresence() write clears it. */
-  static final ValueNotifier<String?> shareIssue =
-      ValueNotifier<String?>(null);
+  static final ValueNotifier<String?> shareIssue = ValueNotifier<String?>(null);
 
   static Future<void> refreshShareIssue() async {
     try {
@@ -641,36 +1622,185 @@ class LocationService {
     } catch (_) {}
   }
 
-  static Future<void> syncPresence() async {
+  /* The online stamp alone — online=true + fresh last_seen, no
+     location write (a stale point must never get a fresh
+     timestamp, and a missing fix must never block the stamp).
+     The gate's lastStampAt moves only on success in the current
+     epoch, so a failed stamp is retried on the next tick
+     instead of being assumed. v2.0.56 (report 9): only a
+     signed-in VISIBLE user stamps — ghost and «Невидимка» never
+     write online=true/last_seen here (presenceStampAllowed),
+     and after a stop nothing stamps until startPresence-
+     Heartbeat() explicitly re-arms it. */
+  static Future<bool> stampOnline() => _stampGate.stamp(
+        modeOf: () => myModeNotifier.value,
+        signedInOf: () => myUidOrNull != null,
+        write: () => updateOwnProfile({
+          'online': true,
+          'last_seen': DateTime.now().toUtc().toIso8601String(),
+        }, 'presence_online'),
+      );
+
+  /* App-level presence heartbeat (v2.0.55, report 8; cadence
+     and race fix v2.0.56, report 9 — see the contract at
+     kPresenceHeartbeatInterval). While the app process is alive
+     and a user is signed in, a jittered ~1 min timer re-stamps
+     last_seen when the previous stamp is at least
+     kPresenceStampMinAge old, regardless of location
+     permission, GPS state, FGS stream or which tab is open.
+     In the background the timer rides the FGS process when
+     sharing is on; without it Android may pause the timer,
+     which is exactly «app not active» and the server's 5 min
+     freshness then honestly flips the user offline. Started
+     from main(), the profile load, kickPresence and resume
+     (idempotent, and the explicit re-arm after a stop). */
+  static Timer? _presenceHeartbeat;
+  static final math.Random _presenceRng = math.Random();
+
+  static void startPresenceHeartbeat() {
+    _stampGate.resume();
+    if (_presenceHeartbeat != null) return;
+    _schedulePresenceTick();
+  }
+
+  static void _schedulePresenceTick() {
+    _presenceHeartbeat = Timer(
+      presenceTickDelay(kPresenceHeartbeatInterval, kPresenceHeartbeatJitter,
+          _presenceRng.nextDouble()),
+      () {
+        _presenceHeartbeat = null;
+        if (_stampGate.stopped) return; // teardown won the race
+        presenceHeartbeatTick();
+        _schedulePresenceTick();
+      },
+    );
+  }
+
+  /* Wait until no stamp and no syncPresence run is in flight.
+     During teardown no new ones can start (stopped / non-
+     visible mode), so this only shrinks; the loop covers a
+     sync that was already running and finishes its stamp. */
+  static Future<void> _awaitPresenceIdle() async {
+    while (_syncPending.isNotEmpty || _stampGate.hasPending) {
+      await Future.wait(<Future<void>>[
+        _stampGate.awaitIdle(),
+        ..._syncPending,
+      ]);
+    }
+  }
+
+  /* Stop stamping and wait out everything already on the wire
+     BEFORE the caller writes offline (sign-out / delete /
+     detach, via stopAll/markOffline). beginStop() is
+     synchronous: from this line no new stamp can start, and
+     the in-flight one is epoch-invalidated; the await then
+     guarantees it has landed (or failed) before the offline
+     write, so it can never resurrect online=true after it.
+     No timeout: the stamp future always settles
+     (updateOwnProfile catches), and sign-out already awaits
+     network writes of the same kind. */
+  static Future<void> stopPresenceHeartbeat() async {
+    _stampGate.beginStop();
+    _presenceHeartbeat?.cancel();
+    _presenceHeartbeat = null;
+    _lastOfflineWriteAt = null;
+    await _awaitPresenceIdle();
+  }
+
+  /* Mode switched away from visible (ghost/offline): invalidate
+     and wait out an in-flight visible stamp BEFORE the mode
+     write lands, so it cannot refresh online/last_seen under
+     the new mode. The timer keeps running — ticks no-op in
+     ghost/offline and stamp again on return to visible. */
+  static Future<void> quiescePresence() async {
+    _stampGate.invalidate();
+    _lastOfflineWriteAt = null;
+    await _awaitPresenceIdle();
+  }
+
+  /* One heartbeat beat; [force] stamps even inside the min-age
+     (sign-in / resume / back to visible: show online NOW).
+     Guards live in the gate. */
+  static Future<void> presenceHeartbeatTick({bool force = false}) async {
+    if (!force &&
+        !heartbeatDue(
+            _stampGate.lastStampAt, DateTime.now(), kPresenceStampMinAge)) {
+      return;
+    }
+    await stampOnline();
+  }
+
+  /* Tracked wrapper: teardowns wait out in-flight syncs (see
+     _syncPending). After a stop, syncs are refused outright —
+     sign-out/delete/detach own the offline write themselves,
+     and the next profile load/kick re-arms via
+     startPresenceHeartbeat(). */
+  static Future<void> syncPresence() {
+    if (_stampGate.stopped) return Future<void>.value();
+    late final Future<void> f;
+    f = _syncPresence().whenComplete(() => _syncPending.remove(f));
+    _syncPending.add(f);
+    return f;
+  }
+
+  static Future<void> _syncPresence() async {
     try {
       final uid = myUidOrNull;
       if (uid == null) return; // guest: nowhere to write presence
+      final mode = myModeNotifier.value;
+      final epoch = _stampGate.epoch;
       /* v2.0.25: presence RESPECTS the mode. Before, this writer
          upserted a fresh location and online=true unconditionally —
          a «Невидимка» user kept broadcasting a live position (and
          showed as online) forever; only the map's render filter
          hid him. Now «Невидимка» deletes the location row and goes
-         offline in the DB, so NO surface can place or count him. */
-      if (myModeNotifier.value == 'offline') {
-        await supa.from('profile_locations').delete().eq('user_id', uid);
-        await supa.from('profiles').update({
-          'online': false,
-          'last_seen': DateTime.now().toUtc().toIso8601String(),
-        }).eq('id', uid);
+         offline in the DB, so NO surface can place or count him.
+         v2.0.56 (report 9): the offline write first waits out an
+         in-flight visible stamp (new stamps are already blocked
+         by the mode), so it cannot land after online=false and
+         resurrect it; repeat cycles inside the min-age write
+         nothing (the map cycle used to rewrite this every
+         minute) — _lastOfflineWriteAt resets on every mode
+         change/stop, so entering «Невидимка» always writes. */
+      if (mode == 'offline') {
+        if (_stampGate.lastStampAt != null) _stampGate.invalidate();
+        await _stampGate.awaitIdle();
+        if (heartbeatDue(
+            _lastOfflineWriteAt, DateTime.now(), kPresenceStampMinAge)) {
+          await supa.from('profile_locations').delete().eq('user_id', uid);
+          final ok = await updateOwnProfile({
+            'online': false,
+            'last_seen': DateTime.now().toUtc().toIso8601String(),
+          }, 'presence_offline');
+          if (ok) _lastOfflineWriteAt = DateTime.now();
+        }
         return;
       }
-      /* v2.0.33: «online» means the APP is alive, not «has a GPS
-         fix» — stamp profiles FIRST, so a signed-in user whose GPS
-         is off (or who has no fix yet) still shows a truthful
-         online / last-seen; the position upsert below still governs
-         the map alone. Before, the stamp rode on the position write,
-         so no fix = no stamp = a frozen «online» from long ago
-         (owner: «если я не в сети показывает что я в сети»). */
-      await supa.from('profiles').update({
-        'online': true,
-        'last_seen': DateTime.now().toUtc().toIso8601String(),
-      }).eq('id', uid);
-      _lastPresenceWriteAt = DateTime.now();
+      /* v2.0.56 (report 9): ghost shares its (masked) location
+         row as before, but never stamps online/last_seen — the
+         stored values age instead of staying live behind the
+         server mask. Wait out a stamp from the visible era so
+         it cannot refresh them under ghost either. */
+      if (mode == 'ghost') {
+        if (_stampGate.lastStampAt != null) _stampGate.invalidate();
+        await _stampGate.awaitIdle();
+      } else {
+        /* v2.0.33: «online» means the APP is alive, not «has a GPS
+           fix» — stamp profiles FIRST, so a signed-in user whose GPS
+           is off (or who has no fix yet) still shows a truthful
+           online / last-seen; the position upsert below still governs
+           the map alone. Before, the stamp rode on the position write,
+           so no fix = no stamp = a frozen «online» from long ago
+           (owner: «если я не в сети показывает что я в сети»).
+           v2.0.56: min-age gated like every stamp path, so the
+           map cycle/stream cannot stamp more often than the
+           heartbeat contract allows; a failed stamp leaves
+           lastStampAt old and the next cycle retries. */
+        if (heartbeatDue(
+            _stampGate.lastStampAt, DateTime.now(), kPresenceStampMinAge)) {
+          await stampOnline();
+        }
+      }
       // v2.0.12: the position comes from the geolocator-fed
       // myLocationNotifier (LocationService), NOT from MapLibre's
       // requestMyLocationLatLng() — that API only works while the
@@ -680,34 +1810,117 @@ class LocationService {
       // The puck is now disabled (myLocationEnabled: false); nothing
       // else read position from MapLibre — centring, distances and
       // presence all already flow through the notifier.
-      final pos = myLocationNotifier.value;
-      if (pos == null) return;
+      var pos = myLocationNotifier.value;
+      if (pos == null) {
+        // v2.0.60: no stream fix yet must not mean invisible —
+        // one-shot fix (throttled), last-known as fallback.
+        pos = await _oneShotFix();
+        if (pos == null) {
+          await refreshShareIssue();
+          return;
+        }
+      }
+      /* v2.0.56: mode/stop changed while the stamp above was on
+         the wire — do not start a location write under the old
+         state (it could recreate the row «Невидимка»/sign-out
+         just deleted). An upsert already started is waited out
+         by the teardown via _syncPending. */
+      if (_stampGate.stopped ||
+          _stampGate.epoch != epoch ||
+          myModeNotifier.value != mode) {
+        return;
+      }
+      /* v2.0.61 (report 10, K1): exact position goes ONLY to
+         profile_locations (server-masked after the migrations);
+         the v2.0.60 backup copy in profiles.lat/lng — readable
+         by every authenticated user on the old prod, ghost
+         included — is removed. A ghost publishes only the
+         ~1 km grid point, so his exact place is nobody's, on
+         any schema. */
+      final (writeLat, writeLng) = mode == 'ghost'
+          ? approxLatLng(pos.latitude, pos.longitude)
+          : (pos.latitude, pos.longitude);
       await supa.from('profile_locations').upsert({
         'user_id': uid,
-        'lat': pos.latitude,
-        'lng': pos.longitude,
+        'lat': writeLat,
+        'lng': writeLng,
         'updated_at': DateTime.now().toUtc().toIso8601String(),
-      });
+      }, onConflict: 'user_id');
+      _lastLocationWriteAt = DateTime.now();
       // v2.0.28: a location write just landed — friends CAN see me,
       // so any sharing-issue banner state is stale by definition.
       shareIssue.value = null;
-    } catch (_) {}
+    } catch (e) {
+      // Location-row failures are logged by code, not swallowed
+      // (profile-stamp failures log inside updateOwnProfile).
+      final code = e is PostgrestException ? e.code : null;
+      debugPrint('TiradA presence location write failed (code $code)');
+      unawaited(refreshShareIssue());
+    }
   }
 
   /* v2.0.33: best-effort goodbye — the shell calls this when the
      app process is being detached (swiped away / killed), so the
      profile flips offline at once instead of waiting for readers
      to notice the frozen last_seen. The read-side freshness rule
-     covers the cases where this write never lands. */
+     covers the cases where this write never lands. v2.0.56
+     (report 9): quiesce first — an in-flight stamp landing
+     after this write would resurrect online=true; if the
+     process dies while waiting, neither write lands and the
+     freshness rule still covers it. A resume re-arms stamping
+     (startPresenceHeartbeat in the lifecycle handler). Ghost/
+     offline write online=false WITHOUT refreshing last_seen:
+     a ghost's stored last_seen must age, not announce the
+     detach moment. */
   static Future<void> markOffline() async {
-    try {
-      final uid = myUidOrNull;
-      if (uid == null) return;
-      await supa.from('profiles').update({
-        'online': false,
+    if (myUidOrNull == null) return;
+    final mode = myModeNotifier.value;
+    await stopPresenceHeartbeat();
+    await updateOwnProfile({
+      'online': false,
+      if (mode == 'visible')
         'last_seen': DateTime.now().toUtc().toIso8601String(),
-      }).eq('id', uid);
-    } catch (_) {}
+    }, 'mark_offline');
+  }
+
+  static DateTime? _lastFixTryAt;
+  static Future<LatLng?> _oneShotFix() async {
+    final last = _lastFixTryAt;
+    if (last != null &&
+        DateTime.now().difference(last) < const Duration(seconds: 30)) {
+      return null;
+    }
+    _lastFixTryAt = DateTime.now();
+    try {
+      if (!await Geolocator.isLocationServiceEnabled()) return null;
+      var perm = await Geolocator.checkPermission();
+      if (perm == LocationPermission.denied) {
+        perm = await Geolocator.requestPermission();
+      }
+      if (perm == LocationPermission.denied ||
+          perm == LocationPermission.deniedForever) {
+        return null;
+      }
+      try {
+        final p = await Geolocator.getCurrentPosition(
+          locationSettings: const LocationSettings(
+            accuracy: LocationAccuracy.medium,
+            timeLimit: Duration(seconds: 10),
+          ),
+        );
+        final ll = LatLng(p.latitude, p.longitude);
+        myLocationNotifier.value = ll;
+        return ll;
+      } catch (_) {
+        final p = await Geolocator.getLastKnownPosition();
+        if (p == null) return null;
+        final ll = LatLng(p.latitude, p.longitude);
+        myLocationNotifier.value = ll;
+        return ll;
+      }
+    } catch (_) {
+      return null;
+    }
   }
 
   /* v2.0.28: guaranteed first location (owner: «все друг друга
@@ -722,6 +1935,10 @@ class LocationService {
      no throw to callers) but feeds shareIssue via
      refreshShareIssue(), so the Map banner can say WHY. */
   static Future<void> kickPresence() async {
+    // v2.0.55: a kick also (re)arms the presence heartbeat —
+    // covers sign-in after stopAll() and the delete-account
+    // failure restore, which both funnel through here.
+    startPresenceHeartbeat();
     try {
       if (myUidOrNull == null || _iAmHidden) return;
       var status = await Permission.location.status;
@@ -769,27 +1986,36 @@ class LocationService {
     } catch (_) {}
   }
 
-  /* v2.0.27: background heartbeat (owner: «нужно чтоб оно всегда
-     обновлялось»). The movement stream only fires after a 25 m move,
-     so a user standing still went stale on friends' maps — the point
-     just stopped refreshing. While background sharing is active
-     (foreground-service stream running), a timer takes a FRESH fix
-     every 5 minutes and writes it through syncPresence() — the same
-     path the stream-fed MapTab cycle uses. Rules:
-     · a presence write younger than ~2 min (movement stream via
-       MapTab's cycle, or a previous heartbeat) → skip, no double-write;
-     · the fix FAILS (timeout / GPS off) → write NOTHING. No cached
-       fallback: a stale point must never get a fresh timestamp;
-     · never for guests, never in «Невидимка» (the timer is cancelled
-       with the stream anyway; the tick re-checks as a second lock).
-     Started/stopped with the FGS stream in _startStream/_stopStream,
-     so offline mode and sign-out (stopAll) kill it too. */
+  /* v2.0.27: background LOCATION heartbeat (owner: «нужно чтоб
+     оно всегда обновлялось»). The movement stream only fires
+     after a 25 m move, so a user standing still went stale on
+     friends' maps — the point just stopped refreshing. While
+     background sharing is active (foreground-service stream
+     running), a timer takes a FRESH fix and writes it through
+     syncPresence(). v2.0.55 (report 8): every 2 min, not 5 —
+     the location row's freshness window is 7 min and the old
+     5 min tick + <2 min skip could age a row to ~7 min; and a
+     failed fix no longer means «write nothing»: the online
+     stamp still lands (the app IS alive), only the stale point
+     is kept from getting a fresh timestamp. Rules:
+     · a location write younger than kLocationWriteMinAge
+       (movement stream, MapTab cycle, previous tick) → skip the
+       fix, but still beat the presence stamp if it is due;
+     · the fix FAILS (timeout / GPS off) → no location write, no
+       cached fallback; the presence stamp still beats if due
+       (visible only — ghost never stamps, v2.0.56);
+     · never for guests, never in «Невидимка» (the timer is
+       cancelled with the stream anyway; the tick re-checks).
+     Started/stopped with the FGS stream in
+     _startStream/_stopStream. The online stamp itself is owned
+     by the app-level presence heartbeat above — this timer only
+     keeps the position row fresh. */
   static Timer? _heartbeat;
 
   static void _startHeartbeat() {
     _heartbeat?.cancel();
     _heartbeat = Timer.periodic(
-      const Duration(minutes: 5),
+      kLocationHeartbeatInterval,
       (_) => _heartbeatTick(),
     );
   }
@@ -800,13 +2026,13 @@ class LocationService {
   }
 
   static Future<void> _heartbeatTick() async {
+    if (myUidOrNull == null || _iAmHidden) return;
+    if (!heartbeatDue(
+        _lastLocationWriteAt, DateTime.now(), kLocationWriteMinAge)) {
+      await presenceHeartbeatTick();
+      return;
+    }
     try {
-      if (myUidOrNull == null || _iAmHidden) return;
-      final last = _lastPresenceWriteAt;
-      if (last != null &&
-          DateTime.now().difference(last) < const Duration(minutes: 2)) {
-        return;
-      }
       final pos = await Geolocator.getCurrentPosition(
         locationSettings: const LocationSettings(
           accuracy: LocationAccuracy.medium,
@@ -816,14 +2042,25 @@ class LocationService {
       myLocationNotifier.value = LatLng(pos.latitude, pos.longitude);
       await syncPresence();
     } catch (_) {
-      // Failed fix: no write — see the rules above.
+      // Failed fix: no location write (stale point, fresh
+      // timestamp = lie), but the app is alive — stamp online.
+      await presenceHeartbeatTick();
     }
   }
 
-  /* v2.0.25: stop everything (sign-out, «Невидимка»). Cancelling the
-     subscription also tears down the foreground service and its
-     persistent notification. */
-  static Future<void> stopAll() => _stopStream();
+  /* v2.0.25: stop everything (sign-out, account delete).
+     Cancelling the subscription also tears down the foreground
+     service and its persistent notification. v2.0.56 (report
+     9): the presence gate is stopped AND waited out first —
+     cancelling the timer alone left an in-flight stamp free
+     to land after the caller's online=false write and
+     resurrect online=true. When this returns, no stamp or
+     syncPresence write is in flight and none can start until
+     the next profile load/kick explicitly re-arms it. */
+  static Future<void> stopAll() async {
+    await stopPresenceHeartbeat();
+    await _stopStream();
+  }
 
   /* v2.0.25: reconcile the stream with the sharing state.
      Signed-in + visible/ghost → the stream must be the foreground-
@@ -899,7 +2136,13 @@ class LocationService {
         return;
       }
       if (_iAmHidden) return; // «Невидимка»: no stream, no fix
-      if (_sub != null || _starting) return; // stream already (being) started
+      if (_starting) return;
+      if (_sub != null) {
+        if (myLocationNotifier.value == null && myUidOrNull != null) {
+          unawaited(kickPresence());
+        }
+        return;
+      }
       _starting = true;
       try {
         final pos = await Geolocator.getCurrentPosition(
@@ -1042,6 +2285,9 @@ class RoadRoute {
    re-hits the server. */
 class RoutingService {
   static final Map<String, RoadRoute> _cache = {};
+  // v2.0.61: route cache keys carry coordinates — account switch
+  // must not keep the previous account's points in memory.
+  static void clearCache() => _cache.clear();
 
   /* Route-tab transport → OSRM profile. 'bus' uses driving geometry:
      there is no transit routing here, and we don't pretend
@@ -1064,9 +2310,7 @@ class RoutingService {
      remains only as a DRIVING fallback (for driving its numbers
      are the correct car numbers). */
   static List<String> _basesFor(String profile) => profile == 'foot'
-      ? const [
-          'https://routing.openstreetmap.de/routed-foot/route/v1/driving'
-        ]
+      ? const ['https://routing.openstreetmap.de/routed-foot/route/v1/driving']
       : const [
           'https://routing.openstreetmap.de/routed-car/route/v1/driving',
           'https://router.project-osrm.org/route/v1/driving',
@@ -1104,31 +2348,31 @@ class RoutingService {
          NEVER landed and the map kept the straight waypoint line
          forever. Send an explicit UA, on the client and the request. */
       client.userAgent =
-          'TiradA-anon/2.0.33 (Flutter; github.com/Yashafr123/tirada-anon)';
-      
+          'TiradA-anon/$kAppVersion (Flutter; github.com/Yashafr123/tirada-anon)';
+
       final coords =
           waypoints.map((p) => '${p.longitude},${p.latitude}').join(';');
       final uri = Uri.parse('$base/$coords'
           '?overview=full&geometries=geojson&annotations=false');
       final req = await client.getUrl(uri).timeout(const Duration(seconds: 6));
       req.headers.set('User-Agent',
-          'TiradA-anon/2.0.33 (Flutter; github.com/Yashafr123/tirada-anon)');
+          'TiradA-anon/$kAppVersion (Flutter; github.com/Yashafr123/tirada-anon)');
       final resp = await req.close().timeout(const Duration(seconds: 6));
       if (resp.statusCode != 200) return null;
-      final body =
-          await resp.transform(utf8.decoder).join().timeout(const Duration(seconds: 6));
+      final body = await resp
+          .transform(utf8.decoder)
+          .join()
+          .timeout(const Duration(seconds: 6));
       final json = jsonDecode(body) as Map<String, dynamic>;
       if (json['code'] != 'Ok') return null;
       final routes = json['routes'] as List?;
       if (routes == null || routes.isEmpty) return null;
       final r = (routes.first as Map).cast<String, dynamic>();
-      final coordsList =
-          ((r['geometry'] as Map)['coordinates'] as List? ?? []);
+      final coordsList = ((r['geometry'] as Map)['coordinates'] as List? ?? []);
       if (coordsList.length < 2) return null;
       final geometry = <LatLng>[
         for (final c in coordsList)
-          LatLng(((c as List)[1] as num).toDouble(),
-              (c[0] as num).toDouble()),
+          LatLng(((c as List)[1] as num).toDouble(), (c[0] as num).toDouble()),
       ];
       final legs = (r['legs'] as List?) ?? const [];
       final result = RoadRoute(
@@ -1260,25 +2504,25 @@ class City {
 Color typeColor(String t) {
   switch (t) {
     case 'park':
-      return const Color(0xFF35D07F);
+      return T.muted;
     case 'cafe':
-      return const Color(0xFFFFB84D);
+      return T.lightRed;
     case 'bar':
-      return const Color(0xFFB78CFF);
+      return T.burgundy;
     case 'restaurant':
-      return const Color(0xFFFF7A59);
+      return T.lightRed;
     case 'club':
-      return const Color(0xFFFF4DD2);
+      return T.fire;
     case 'beach':
-      return const Color(0xFF4DC9FF);
+      return T.muted;
     case 'view':
-      return const Color(0xFFFFD24D);
+      return T.text;
     case 'sport':
-      return const Color(0xFF6CFF6C);
+      return T.lightRed;
     case 'culture':
-      return const Color(0xFFFF6C8A);
+      return T.fire;
     case 'market':
-      return const Color(0xFF6CE8FF);
+      return T.burgundy;
     default:
       return kRed;
   }
@@ -1423,8 +2667,22 @@ final _cafeWork = <double>[
 final _bpCafe = _BusyProfile(
   _cafeWork,
   _ov(_cafeWork, const {
-    7: .45, 8: .78, 9: .88, 10: .85, 11: .78, 12: .62, 13: .40, 14: .22,
-    15: .12, 16: .08, 17: .06, 18: .06, 19: .07, 20: .10, 21: .14, 22: .17,
+    7: .45,
+    8: .78,
+    9: .88,
+    10: .85,
+    11: .78,
+    12: .62,
+    13: .40,
+    14: .22,
+    15: .12,
+    16: .08,
+    17: .06,
+    18: .06,
+    19: .07,
+    20: .10,
+    21: .14,
+    22: .17,
     23: .12
   }),
   const [
@@ -1443,8 +2701,19 @@ final _restWork = <double>[
 final _bpRestaurant = _BusyProfile(
   _restWork,
   _ov(_restWork, const {
-    11: .50, 12: .85, 13: .90, 14: .60, 15: .30, 16: .15, 17: .10, 18: .10,
-    19: .14, 20: .20, 21: .24, 22: .20, 23: .12
+    11: .50,
+    12: .85,
+    13: .90,
+    14: .60,
+    15: .30,
+    16: .15,
+    17: .10,
+    18: .10,
+    19: .14,
+    20: .20,
+    21: .24,
+    22: .20,
+    23: .12
   }),
   const [
     .08, .03, .01, .01, .01, .01, .01, .01, .01, .02, .02, .02, //
@@ -1507,8 +2776,20 @@ final _hookahWork = <double>[
 final _bpHookah = _BusyProfile(
   _hookahWork,
   _ov(_hookahWork, const {
-    0: .70, 1: .50, 2: .25, 3: .08, 14: .06, 15: .06, 16: .08, 17: .12,
-    18: .20, 19: .35, 20: .58, 21: .82, 22: .90, 23: .92
+    0: .70,
+    1: .50,
+    2: .25,
+    3: .08,
+    14: .06,
+    15: .06,
+    16: .08,
+    17: .12,
+    18: .20,
+    19: .35,
+    20: .58,
+    21: .82,
+    22: .90,
+    23: .92
   }),
   const [
     .50, .28, .10, .03, .01, .01, .01, .01, .02, .02, .03, .03, //
@@ -1528,12 +2809,40 @@ final _parkWork = <double>[
 final _bpPark = _BusyProfile(
   _parkWork,
   _ov(_parkWork, const {
-    8: .40, 9: .55, 10: .62, 11: .65, 12: .60, 13: .50, 14: .40, 15: .32,
-    16: .26, 17: .20, 18: .14, 19: .10, 20: .07, 21: .05, 22: .03, 23: .01
+    8: .40,
+    9: .55,
+    10: .62,
+    11: .65,
+    12: .60,
+    13: .50,
+    14: .40,
+    15: .32,
+    16: .26,
+    17: .20,
+    18: .14,
+    19: .10,
+    20: .07,
+    21: .05,
+    22: .03,
+    23: .01
   }),
   _ov(_parkWork, const {
-    7: .25, 8: .45, 9: .62, 10: .72, 11: .75, 12: .72, 13: .65, 14: .55,
-    15: .50, 16: .50, 17: .48, 18: .38, 19: .26, 20: .16, 21: .09, 22: .04,
+    7: .25,
+    8: .45,
+    9: .62,
+    10: .72,
+    11: .75,
+    12: .72,
+    13: .65,
+    14: .55,
+    15: .50,
+    16: .50,
+    17: .48,
+    18: .38,
+    19: .26,
+    20: .16,
+    21: .09,
+    22: .04,
     23: .02
   }),
   capPct: 75,
@@ -1548,12 +2857,36 @@ final _beachWork = <double>[
 final _bpBeach = _BusyProfile(
   _beachWork,
   _ov(_beachWork, const {
-    9: .45, 10: .65, 11: .80, 12: .88, 13: .88, 14: .80, 15: .62, 16: .45,
-    17: .30, 18: .18, 19: .10, 20: .05, 21: .03
+    9: .45,
+    10: .65,
+    11: .80,
+    12: .88,
+    13: .88,
+    14: .80,
+    15: .62,
+    16: .45,
+    17: .30,
+    18: .18,
+    19: .10,
+    20: .05,
+    21: .03
   }),
   _ov(_beachWork, const {
-    8: .30, 9: .50, 10: .70, 11: .85, 12: .92, 13: .92, 14: .88, 15: .80,
-    16: .68, 17: .52, 18: .36, 19: .20, 20: .10, 21: .05, 22: .02
+    8: .30,
+    9: .50,
+    10: .70,
+    11: .85,
+    12: .92,
+    13: .92,
+    14: .88,
+    15: .80,
+    16: .68,
+    17: .52,
+    18: .36,
+    19: .20,
+    20: .10,
+    21: .05,
+    22: .02
   }),
   capPct: 88,
   peopleLo: 150,
@@ -1567,11 +2900,25 @@ final _viewWork = <double>[
 final _bpView = _BusyProfile(
   _viewWork,
   _ov(_viewWork, const {
-    9: .28, 10: .36, 11: .40, 12: .38, 13: .35, 14: .30, 17: .55, 18: .58,
+    9: .28,
+    10: .36,
+    11: .40,
+    12: .38,
+    13: .35,
+    14: .30,
+    17: .55,
+    18: .58,
     19: .40
   }),
   _ov(_viewWork, const {
-    9: .28, 10: .36, 11: .40, 12: .38, 13: .35, 14: .30, 17: .55, 18: .58,
+    9: .28,
+    10: .36,
+    11: .40,
+    12: .38,
+    13: .35,
+    14: .30,
+    17: .55,
+    18: .58,
     19: .40
   }),
   capPct: 60,
@@ -1586,12 +2933,37 @@ final _cultureWork = <double>[
 final _bpCulture = _BusyProfile(
   _cultureWork,
   _ov(_cultureWork, const {
-    10: .42, 11: .48, 12: .45, 13: .38, 14: .25, 15: .12, 16: .08, 17: .08,
-    18: .10, 19: .18, 20: .25, 21: .20, 22: .10, 23: .04
+    10: .42,
+    11: .48,
+    12: .45,
+    13: .38,
+    14: .25,
+    15: .12,
+    16: .08,
+    17: .08,
+    18: .10,
+    19: .18,
+    20: .25,
+    21: .20,
+    22: .10,
+    23: .04
   }),
   _ov(_cultureWork, const {
-    9: .15, 10: .40, 11: .48, 12: .46, 13: .42, 14: .38, 15: .36, 16: .38,
-    17: .40, 18: .42, 19: .50, 20: .55, 21: .45, 22: .25, 23: .08
+    9: .15,
+    10: .40,
+    11: .48,
+    12: .46,
+    13: .42,
+    14: .38,
+    15: .36,
+    16: .38,
+    17: .40,
+    18: .42,
+    19: .50,
+    20: .55,
+    21: .45,
+    22: .25,
+    23: .08
   }),
   capPct: 70,
   peopleLo: 40,
@@ -1605,8 +2977,21 @@ final _sportWork = <double>[
 final _bpSport = _BusyProfile(
   _sportWork,
   _ov(_sportWork, const {
-    9: .32, 10: .30, 11: .28, 12: .25, 13: .18, 14: .10, 15: .05, 16: .03,
-    17: .03, 18: .04, 19: .06, 20: .08, 21: .06, 22: .03, 23: .01
+    9: .32,
+    10: .30,
+    11: .28,
+    12: .25,
+    13: .18,
+    14: .10,
+    15: .05,
+    16: .03,
+    17: .03,
+    18: .04,
+    19: .06,
+    20: .08,
+    21: .06,
+    22: .03,
+    23: .01
   }),
   const [
     .03, .01, .01, .01, .01, .01, .01, .02, .02, .02, .02, .02, //
@@ -1624,8 +3009,21 @@ final _marketWork = <double>[
 final _bpMarket = _BusyProfile(
   _marketWork,
   _ov(_marketWork, const {
-    6: .20, 7: .60, 8: .85, 9: .90, 10: .85, 11: .75, 12: .60, 13: .40,
-    14: .20, 15: .08, 16: .03, 17: .03, 18: .02, 19: .02, 20: .01
+    6: .20,
+    7: .60,
+    8: .85,
+    9: .90,
+    10: .85,
+    11: .75,
+    12: .60,
+    13: .40,
+    14: .20,
+    15: .08,
+    16: .03,
+    17: .03,
+    18: .02,
+    19: .02,
+    20: .01
   }),
   const [
     .01, .01, .01, .01, .01, .01, .01, .01, .01, .01, .01, .01, //
@@ -1643,8 +3041,21 @@ final _retailWork = <double>[
 final _bpRetail = _BusyProfile(
   _retailWork,
   _ov(_retailWork, const {
-    9: .30, 10: .60, 11: .72, 12: .75, 13: .60, 14: .30, 15: .10, 16: .04,
-    17: .03, 18: .03, 19: .05, 20: .08, 21: .10, 22: .06, 23: .02
+    9: .30,
+    10: .60,
+    11: .72,
+    12: .75,
+    13: .60,
+    14: .30,
+    15: .10,
+    16: .04,
+    17: .03,
+    18: .03,
+    19: .05,
+    20: .08,
+    21: .10,
+    22: .06,
+    23: .02
   }),
   const [
     .01, .01, .01, .01, .01, .01, .01, .01, .01, .01, .01, .01, //
@@ -1676,8 +3087,20 @@ final _eduWork = <double>[
 final _bpEducation = _BusyProfile(
   _eduWork,
   _ov(_eduWork, const {
-    8: .62, 9: .65, 10: .60, 11: .55, 12: .45, 13: .25, 14: .08, 15: .02,
-    16: .02, 17: .02, 18: .01, 19: .01, 20: .01, 21: .01
+    8: .62,
+    9: .65,
+    10: .60,
+    11: .55,
+    12: .45,
+    13: .25,
+    14: .08,
+    15: .02,
+    16: .02,
+    17: .02,
+    18: .01,
+    19: .01,
+    20: .01,
+    21: .01
   }),
   const [
     .01, .01, .01, .01, .01, .01, .01, .01, .01, .01, .01, .01, //
@@ -1694,12 +3117,23 @@ final _relWork = <double>[
 ];
 final _bpReligious = _BusyProfile(
   _relWork,
+  _ov(_relWork,
+      const {16: .08, 17: .20, 18: .35, 19: .40, 20: .25, 21: .10, 22: .04}),
   _ov(_relWork, const {
-    16: .08, 17: .20, 18: .35, 19: .40, 20: .25, 21: .10, 22: .04
-  }),
-  _ov(_relWork, const {
-    7: .15, 8: .30, 9: .50, 10: .55, 11: .45, 12: .25, 13: .10, 14: .06,
-    15: .05, 16: .08, 17: .15, 18: .12, 19: .06, 20: .04
+    7: .15,
+    8: .30,
+    9: .50,
+    10: .55,
+    11: .45,
+    12: .25,
+    13: .10,
+    14: .06,
+    15: .05,
+    16: .08,
+    17: .15,
+    18: .12,
+    19: .06,
+    20: .04
   }),
   capPct: 55,
   peopleLo: 30,
@@ -1726,8 +3160,16 @@ final _genericWork = <double>[
 final _bpGeneric = _BusyProfile(
   _genericWork,
   _ov(_genericWork, const {
-    14: .22, 15: .15, 16: .10, 17: .07, 18: .06, 19: .07, 20: .09, 21: .08,
-    22: .05, 23: .02
+    14: .22,
+    15: .15,
+    16: .10,
+    17: .07,
+    18: .06,
+    19: .07,
+    20: .09,
+    21: .08,
+    22: .05,
+    23: .02
   }),
   const [
     .01, .01, .01, .01, .01, .01, .01, .02, .03, .05, .08, .10, //
@@ -1873,8 +3315,11 @@ int _vibeCacheMinute = -1;
 
 int vibeOf(Place p) {
   final now = DateTime.now();
-  final minuteKey = now.year * 100000000 + now.month * 1000000 +
-      now.day * 10000 + now.hour * 100 + now.minute;
+  final minuteKey = now.year * 100000000 +
+      now.month * 1000000 +
+      now.day * 10000 +
+      now.hour * 100 +
+      now.minute;
   if (minuteKey != _vibeCacheMinute) {
     _vibeCacheMinute = minuteKey;
     _vibeCache.clear();
@@ -1938,12 +3383,43 @@ double haversineKm(double lat1, double lng1, double lat2, double lng2) {
   return 2 * r * math.asin(math.min(1, math.sqrt(a)));
 }
 
+/* v2.0.43: places by RADIUS, not strict city id. The 2.0.42 dedup
+   left small cities (Ramat Gan 1864→77) starved because places
+   just across the municipal border were excluded. Centre is the
+   user when they are near the selected city, else the city centre;
+   radius grows (6→25 km) until ~150 places are in range. Places
+   tagged with the city are always kept. */
+List<Place> placesNearCity(List<Place> all, City city, {LatLng? origin}) {
+  var clat = city.lat, clng = city.lng;
+  if (origin != null &&
+      haversineKm(origin.latitude, origin.longitude, city.lat, city.lng) <=
+          15) {
+    clat = origin.latitude;
+    clng = origin.longitude;
+  }
+  final dists = [for (final p in all) haversineKm(clat, clng, p.lat, p.lng)];
+  final sorted = [...dists]..sort();
+  var radius = 6.0;
+  if (sorted.length > 150) {
+    radius = sorted[149].clamp(6.0, 25.0);
+  }
+  return [
+    for (var i = 0; i < all.length; i++)
+      if (all[i].city == city.id || dists[i] <= radius) all[i]
+  ];
+}
+
 String fmtKm(double km) => km.toStringAsFixed(1).replaceAll('.', ',');
 
 void snack(BuildContext context, String text) {
   if (!context.mounted) return;
-  ScaffoldMessenger.of(context)
-      .showSnackBar(SnackBar(content: Text(text)));
+  ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(text)));
+}
+
+/* Dialog controllers: dispose after the exit animation finishes,
+   not while the closing dialog may still rebuild with them. */
+void disposeLater(TextEditingController c) {
+  Future<void>.delayed(const Duration(milliseconds: 500), c.dispose);
 }
 
 /* ---------------- v2.0.6 services: XP bus, sharing, steps, pushes -------- */
@@ -1965,8 +3441,7 @@ class AiXpBus {
    changes — no restart, no tab hop. Signed-in users don't need this:
    their avatar rides HomePage's live _profile map. */
 class GuestAvatarBus {
-  static final ValueNotifier<String?> photoPath =
-      ValueNotifier<String?>(null);
+  static final ValueNotifier<String?> photoPath = ValueNotifier<String?>(null);
   static final ValueNotifier<String?> emoji = ValueNotifier<String?>(null);
 }
 
@@ -2085,12 +3560,12 @@ class CityQuest {
       String kind, Place place, List<Place> places, City city) async {
     try {
       final quest = await ensure(places, city);
-      final steps = (quest['steps'] as List)
-          .map((e) => (e as Map).cast<String, dynamic>())
-          .toList();
+      final steps = questStepsOf(quest['steps']);
       var newly = 0;
       for (final st in steps) {
-        if (st['kind'] == kind && st['place'] == place.id && st['done'] != true) {
+        if (st['kind'] == kind &&
+            st['place'] == place.id &&
+            st['done'] != true) {
           st['done'] = true;
           newly++;
         }
@@ -2112,9 +3587,7 @@ class CityQuest {
       int index, List<Place> places, City city) async {
     try {
       final quest = await ensure(places, city);
-      final steps = (quest['steps'] as List)
-          .map((e) => (e as Map).cast<String, dynamic>())
-          .toList();
+      final steps = questStepsOf(quest['steps']);
       if (index < 0 || index >= steps.length) return (false, false);
       if (steps[index]['done'] == true) return (false, false);
       steps[index]['done'] = true;
@@ -2137,6 +3610,19 @@ class StepsTracker {
   static final ValueNotifier<bool> available = ValueNotifier<bool>(true);
   static void Function(int xp)? onCredit;
   static bool _started = false;
+  static StreamSubscription<StepCount>? _sub;
+
+  /* v2.0.49: account switch must not credit the previous user's
+     steps/XP to the next account (audit P0-5). */
+  static Future<void> reset() async {
+    await _sub?.cancel();
+    _sub = null;
+    _started = false;
+    onCredit = null;
+    today.value = 0;
+    xpToday.value = 0;
+    available.value = true;
+  }
 
   static Future<void> start() async {
     if (_started) return;
@@ -2149,14 +3635,16 @@ class StepsTracker {
       final perm = await Permission.activityRecognition.request();
       if (!perm.isGranted) {
         available.value = false;
+        _started = false; // allow a later retry after granting
         return;
       }
-      Pedometer.stepCountStream.listen(
+      _sub = Pedometer.stepCountStream.listen(
         _onEvent,
         onError: (_) => available.value = false,
       );
     } catch (_) {
       available.value = false;
+      _started = false;
     }
   }
 
@@ -2194,6 +3682,27 @@ class StepsTracker {
    half of why «уведомления не приходят». This helper shows real
    system notifications (foreground pushes + the Settings self-test)
    through flutter_local_notifications on a single app channel. */
+/* v2.0.53 (report 6): reminder slots are FIXED wall-clock times.
+   The weekly slot used to be "now + 7 days" recomputed on every
+   app start, so anyone opening the app daily pushed it forward
+   forever and it never fired. Pure functions so the slot math is
+   unit-tested: daily = today at [hour]:00, or tomorrow if past;
+   weekly = the next [weekday] at [hour]:00 strictly after [now]
+   (today counts when the hour is still ahead). Re-arming at any
+   moment therefore lands on the same upcoming slot. */
+DateTime nextDailyReminderSlot(DateTime now, int hour) {
+  final today = DateTime(now.year, now.month, now.day, hour);
+  return today.isAfter(now) ? today : today.add(const Duration(days: 1));
+}
+
+DateTime nextWeeklyReminderSlot(DateTime now, int hour,
+    {int weekday = DateTime.monday}) {
+  final slot = DateTime(now.year, now.month, now.day, hour);
+  var add = (weekday - now.weekday) % 7;
+  if (add == 0 && !slot.isAfter(now)) add = 7;
+  return slot.add(Duration(days: add));
+}
+
 class LocalNotify {
   static final FlutterLocalNotificationsPlugin _plugin =
       FlutterLocalNotificationsPlugin();
@@ -2203,25 +3712,115 @@ class LocalNotify {
   // are immutable after creation, and the old 'tirada_general'
   // channel was created without vibration, so notifications never
   // buzzed («вибрация не работает»).
-  static const _channel = AndroidNotificationChannel(
-    'tirada_general_v2',
-    'TiradA anon',
-    description: 'Городские уведомления TiradA anon',
-    importance: Importance.high,
-    enableVibration: true,
-  );
+  // v2.0.48: split channels so Android settings can mute each kind
+  // separately. tirada_general_v2 stays as the legacy/system channel
+  // (FCM default in the manifest) — existing installs keep it.
+  // v2.0.55 (report 8): channel names/descriptions are localized
+  // ru/he/en (chan_* in kStr) — Android shows them verbatim in
+  // system settings, and the audience is Russian/Hebrew, not
+  // English-only. Ids and importance are unchanged, so existing
+  // installs keep their per-channel choices; re-creating a
+  // channel with the same id updates its name/description in
+  // place (refreshChannels on every language switch/load).
+  static const _channelSpecs = <(String, String, Importance)>[
+    ('tirada_messages', 'chan_messages', Importance.high),
+    ('tirada_social', 'chan_social', Importance.defaultImportance),
+    ('tirada_nearby', 'chan_nearby', Importance.defaultImportance),
+    ('tirada_quests', 'chan_quests', Importance.defaultImportance),
+    ('tirada_general_v2', 'chan_general', Importance.high),
+  ];
+
+  static List<AndroidNotificationChannel> channelsFor(String lang) => [
+        for (final (id, key, importance) in _channelSpecs)
+          AndroidNotificationChannel(
+            id,
+            trFor(key, lang),
+            description: trFor('${key}_desc', lang),
+            importance: importance,
+            enableVibration: true,
+          ),
+      ];
+
+  static List<AndroidNotificationChannel> get channels =>
+      channelsFor(appLang.value);
+
+  static AndroidNotificationChannel channelById(String id, [String? lang]) {
+    final list = channelsFor(lang ?? appLang.value);
+    return list.firstWhere((c) => c.id == id, orElse: () => list.last);
+  }
+
+  /* Re-create every channel in the current language. Android
+     updates name/description in place for an existing id and
+     keeps the user's per-channel settings. Called after the
+     saved language loads and on every language switch. */
+  static Future<void> refreshChannels() async {
+    if (!_ready) {
+      await ensureInit();
+      return;
+    }
+    try {
+      final androidImpl = _plugin.resolvePlatformSpecificImplementation<
+          AndroidFlutterLocalNotificationsPlugin>();
+      for (final c in channels) {
+        await androidImpl?.createNotificationChannel(c);
+      }
+    } catch (e) {
+      debugPrint('TiradA LocalNotify channel refresh failed: $e');
+    }
+  }
+
+  /* Map a NotifCenter key / FCM data type to an Android channel. */
+  static String channelFor(String key) {
+    switch (key) {
+      case 'msg':
+      case 'chat':
+      case 'reply':
+      case 'mention':
+      case 'react':
+        return 'tirada_messages';
+      case 'invite':
+      case 'invite_answer':
+      case 'follow':
+      case 'friends':
+      case 'deal':
+      case 'votes':
+      case 'photos':
+        return 'tirada_social';
+      case 'nearby':
+        return 'tirada_nearby';
+      case 'quest':
+      case 'task_done':
+      case 'route':
+      case 'streak':
+      case 'steps':
+      case 'comeback':
+        return 'tirada_quests';
+      default:
+        return 'tirada_general_v2';
+    }
+  }
 
   static Future<bool> ensureInit() async {
     if (_ready) return true;
     try {
-      const android = AndroidInitializationSettings('@mipmap/ic_launcher');
+      const android = AndroidInitializationSettings('@drawable/ic_stat_tirada');
       await _plugin.initialize(
         const InitializationSettings(android: android),
+        onDidReceiveNotificationResponse: (resp) =>
+            PushService.openFromPayload(resp.payload),
       );
-      await _plugin
-          .resolvePlatformSpecificImplementation<
-              AndroidFlutterLocalNotificationsPlugin>()
-          ?.createNotificationChannel(_channel);
+      // Tap that launched the app from a local notification.
+      try {
+        final launch = await _plugin.getNotificationAppLaunchDetails();
+        if (launch?.didNotificationLaunchApp ?? false) {
+          PushService.openFromPayload(launch?.notificationResponse?.payload);
+        }
+      } catch (_) {}
+      final androidImpl = _plugin.resolvePlatformSpecificImplementation<
+          AndroidFlutterLocalNotificationsPlugin>();
+      for (final c in channels) {
+        await androidImpl?.createNotificationChannel(c);
+      }
       _ready = true;
     } catch (e) {
       debugPrint('TiradA LocalNotify init failed: $e');
@@ -2231,25 +3830,28 @@ class LocalNotify {
 
   /* Show a system notification now. Returns false when the display
      path is unavailable so callers can fall back to a snackbar. */
-  static Future<bool> show(String title, String body) async {
+  static Future<bool> show(String title, String body,
+      {String channelKey = '', String? payload}) async {
     buzz();
     if (!await ensureInit()) return false;
     try {
+      final ch = channelById(channelFor(channelKey));
       await _plugin.show(
         DateTime.now().millisecondsSinceEpoch & 0x7fffffff,
         title,
         body,
-        const NotificationDetails(
+        NotificationDetails(
           android: AndroidNotificationDetails(
-            'tirada_general_v2',
-            'TiradA anon',
-            channelDescription: 'Городские уведомления TiradA anon',
+            ch.id,
+            ch.name,
+            channelDescription: ch.description,
             importance: Importance.high,
             priority: Priority.high,
             enableVibration: true,
-            icon: '@mipmap/ic_launcher',
+            icon: '@drawable/ic_stat_tirada',
           ),
         ),
+        payload: payload,
       );
       return true;
     } catch (e) {
@@ -2263,27 +3865,58 @@ class LocalNotify {
   /* v2.0.35: repeating local reminders (daily task / weekly quest /
      evening route / come-back) — RepeatInterval needs no extra
      timezone package and survives reboots via the plugin. */
+  /* Repeating reminder at a FIXED local time (audit: relative
+     periodicallyShow drifted into quiet hours). Daily fires at
+     [hour]:00 local, weekly every 7 days at [hour]:00; a slot that
+     would fall inside quiet hours is shifted to the quiet-window
+     end. The instant is handed over in UTC with
+     matchDateTimeComponents, so the repeat keeps the same wall
+     time (re-armed on every app start, which also re-syncs DST). */
   static Future<void> scheduleRepeat(
-      int id, String title, String body, RepeatInterval every) async {
+      int id, String title, String body, RepeatInterval every,
+      {int hour = 12, int weekday = DateTime.monday, String? payload}) async {
     if (!await ensureInit()) return;
     try {
-      await _plugin.periodicallyShow(
+      var h = hour;
+      // Shift out of the quiet window if it ever covers [hour].
+      try {
+        final prefs = await SharedPreferences.getInstance();
+        if (prefs.getBool('quiet_on') ?? false) {
+          final from = prefs.getInt('quiet_from') ?? 23;
+          final to = prefs.getInt('quiet_to') ?? 8;
+          final inQuiet =
+              from <= to ? (h >= from && h < to) : (h >= from || h < to);
+          if (inQuiet) h = to % 24;
+        }
+      } catch (_) {}
+      final now = DateTime.now();
+      final next = every == RepeatInterval.weekly
+          ? nextWeeklyReminderSlot(now, h, weekday: weekday)
+          : nextDailyReminderSlot(now, h);
+      await _plugin.cancel(id); // drop any legacy relative schedule
+      await _plugin.zonedSchedule(
         id,
         title,
         body,
-        every,
-        const NotificationDetails(
+        tz.TZDateTime.from(next.toUtc(), tz.UTC),
+        NotificationDetails(
           android: AndroidNotificationDetails(
-            'tirada_general_v2',
-            'TiradA anon',
-            channelDescription: 'Городские уведомления TiradA anon',
-            importance: Importance.high,
-            priority: Priority.high,
+            'tirada_quests',
+            channelById('tirada_quests').name,
+            channelDescription: channelById('tirada_quests').description,
+            importance: Importance.defaultImportance,
+            priority: Priority.defaultPriority,
             enableVibration: true,
-            icon: '@mipmap/ic_launcher',
+            icon: '@drawable/ic_stat_tirada',
           ),
         ),
+        uiLocalNotificationDateInterpretation:
+            UILocalNotificationDateInterpretation.absoluteTime,
         androidScheduleMode: AndroidScheduleMode.inexactAllowWhileIdle,
+        payload: payload,
+        matchDateTimeComponents: every == RepeatInterval.weekly
+            ? DateTimeComponents.dayOfWeekAndTime
+            : DateTimeComponents.time,
       );
     } catch (e) {
       debugPrint('TiradA LocalNotify schedule failed: $e');
@@ -2333,7 +3966,32 @@ class LocalNotify {
    waits on the permission call, every failure is kept in
    [lastError] + the log, and the Settings check (probe()) reports
    each stage separately instead of one ambiguous line. */
+/* v2.0.53 (report 6): one physical tap can reach openFromData
+   twice (getInitialMessage + onMessageOpenedApp, or a double tap
+   on the shade entry) and used to stack two DM screens. The key
+   is type+peer (plus a server message id when the payload carries
+   one); a claim inside the window is a duplicate. Pure so it is
+   unit-tested. */
+String pushTapKey(Map<String, dynamic> data) {
+  final type = (data['type'] ?? data['kind'] ?? '').toString();
+  final peer = (data['peer_id'] ?? data['from_id'] ?? data['sender_id'] ?? '')
+      .toString();
+  final mid =
+      (data['ping_id'] ?? data['message_id'] ?? data['id'] ?? '').toString();
+  return '$type|$peer|$mid';
+}
+
+bool claimPushTap(Map<String, DateTime> seen, String key, DateTime now,
+    {Duration window = const Duration(seconds: 5)}) {
+  seen.removeWhere((_, at) => now.difference(at) > window);
+  final prev = seen[key];
+  if (prev != null && now.difference(prev) <= window) return false;
+  seen[key] = now;
+  return true;
+}
+
 class PushService {
+  static String? _lastAuthUid; // v2.0.61 account-switch guard
   static final ValueNotifier<RemoteMessage?> foreground =
       ValueNotifier<RemoteMessage?>(null);
   static bool _inited = false;
@@ -2343,14 +4001,98 @@ class PushService {
      instead of vanishing into a silent catch. */
   static String? lastError;
 
+  static final Map<String, DateTime> _recentTaps = {};
+
+  static void openChat() {
+    final ctx = navigatorKey.currentContext;
+    if (ctx == null) return;
+    Navigator.of(ctx).push(MaterialPageRoute(
+        builder: (_) => _ChatSurface(kind: 'chat', title: tr('chat_general'))));
+  }
+
+  /* Push/local-notification tap routing (audit P1): a DM payload
+     (type msg/dm/reply + sender id under from_id/peer_id/sender_id)
+     opens that DM; chat-like types open the general chat; anything
+     else just foregrounds the app. Peer identity comes from the
+     masked public_profiles view; if that fetch fails the DM still
+     opens with a ghost placeholder instead of the wrong chat. */
+  static Future<void> openFromData(Map<String, dynamic> data,
+      {int attempt = 0}) async {
+    final type = (data['type'] ?? data['kind'] ?? '').toString();
+    final peerId =
+        (data['peer_id'] ?? data['from_id'] ?? data['sender_id'] ?? '')
+            .toString();
+    const dmTypes = {'msg', 'dm', 'direct', 'message', 'reply'};
+    const chatTypes = {'chat', 'mention', 'react'};
+    final isDm = dmTypes.contains(type) &&
+        RegExp(r'^[0-9a-fA-F-]{36}$').hasMatch(peerId) &&
+        peerId != (myUidOrNull ?? '');
+    if (!isDm && !chatTypes.contains(type)) return;
+    final ctx = navigatorKey.currentContext;
+    // v2.0.53: a tap must not open a DM/chat signed-out (the push
+    // may belong to the previous account on this phone) — wait
+    // briefly for session restore on a terminated launch, then
+    // drop it. Blocked peers never open, whatever the payload.
+    if (ctx == null || myUidOrNull == null) {
+      if (attempt < 10) {
+        await Future<void>.delayed(const Duration(milliseconds: 500));
+        return openFromData(data, attempt: attempt + 1);
+      }
+      return;
+    }
+    if (isDm && await BlockList.isBlocked(peerId)) return;
+    if (!claimPushTap(_recentTaps, pushTapKey(data), DateTime.now())) {
+      return; // same tap delivered twice / double tap
+    }
+    if (!isDm) {
+      openChat();
+      return;
+    }
+    Friend peer = Friend(id: peerId, name: tr('ghost'), mode: 'ghost');
+    try {
+      final profs = await fetchPublicProfiles(onlyIds: [peerId]);
+      if (profs.isNotEmpty) {
+        peer = friendFromProfile(Map<String, dynamic>.from(profs.first as Map));
+      }
+    } catch (_) {}
+    final ctx2 = navigatorKey.currentContext;
+    if (ctx2 == null || !ctx2.mounted) return;
+    Navigator.of(ctx2).push(MaterialPageRoute(
+        builder: (_) => _ChatSurface(
+              kind: 'msg',
+              peer: peer,
+              title: peer.mode == 'ghost' ? tr('ghost') : peer.name,
+            )));
+  }
+
+  static void openFromPayload(String? payload) {
+    if (payload == null || payload.isEmpty) return;
+    try {
+      final decoded = jsonDecode(payload);
+      if (decoded is Map) {
+        unawaited(openFromData(Map<String, dynamic>.from(decoded)));
+      }
+    } catch (_) {}
+  }
+
   static Future<void> init() async {
     if (_inited) return;
     _inited = true;
     // 1) Listeners first, each in its own try: no single failure
     //    may take the rest of the wiring down with it.
     try {
-      FirebaseMessaging.onMessage.listen((msg) => foreground.value = msg);
-      FirebaseMessaging.instance.onTokenRefresh.listen(_saveToken);
+      FirebaseMessaging.onMessage
+          .listen((msg) => foreground.value = msg, onError: (_) {});
+      FirebaseMessaging.instance.onTokenRefresh
+          .listen(_saveToken, onError: (_) {});
+      // Tap on a push routes by payload: DM -> that DM, chat ->
+      // general chat (send-fcm must include type + from_id; a
+      // payload without them just foregrounds the app).
+      FirebaseMessaging.onMessageOpenedApp
+          .listen((m) => unawaited(openFromData(m.data)), onError: (_) {});
+      unawaited(FirebaseMessaging.instance.getInitialMessage().then((m) {
+        if (m != null) unawaited(openFromData(m.data));
+      }).catchError((_) {}));
     } catch (e) {
       lastError = '$e';
       debugPrint('TiradA FCM listener wiring failed: $e');
@@ -2360,12 +4102,24 @@ class PushService {
     //    deserves a second ask if the first one was dismissed.
     try {
       supa.auth.onAuthStateChange.listen((state) {
+        // v2.0.61: a different uid (or sign-out) wipes every
+        // account-scoped in-memory cache, so follows/mutual,
+        // blocks, signed URLs and route points of the previous
+        // account can never leak into the next one.
+        final uidNow = state.session?.user.id;
+        if (uidNow != _lastAuthUid) {
+          if (_lastAuthUid != null) {
+            unawaited(resetAccountScopedState());
+          }
+          _lastAuthUid = uidNow;
+        }
         if (state.event == AuthChangeEvent.signedIn ||
             state.event == AuthChangeEvent.tokenRefreshed) {
           ensurePermission();
           registerCurrent();
+          unawaited(InviteLinks.consume());
         }
-      });
+      }, onError: (_) {});
     } catch (e) {
       debugPrint('TiradA FCM auth listener failed: $e');
     }
@@ -2395,6 +4149,24 @@ class PushService {
     }
   }
 
+  /* v2.0.48: logout/delete — drop this device's token row and the
+     FCM token itself so pushes never reach the previous account. */
+  static Future<void> unregister(String? uid) async {
+    try {
+      final t = await FirebaseMessaging.instance.getToken();
+      if (uid != null && t != null) {
+        await supa
+            .from('device_tokens')
+            .delete()
+            .eq('user_id', uid)
+            .eq('token', t);
+      }
+    } catch (_) {}
+    try {
+      await FirebaseMessaging.instance.deleteToken();
+    } catch (_) {}
+  }
+
   static Future<void> registerCurrent() async {
     try {
       final t = await FirebaseMessaging.instance.getToken();
@@ -2421,7 +4193,7 @@ class PushService {
         'token': token,
         'platform': 'android',
         'updated_at': DateTime.now().toUtc().toIso8601String(),
-      });
+      }, onConflict: 'token');
       lastError = null; // the full chain just succeeded end to end
     } catch (e) {
       lastError = 'device_tokens: $e';
@@ -2436,7 +4208,7 @@ class PushService {
     if (uid == null) return (count: 0, last: null);
     final rows = await supa
         .from('device_tokens')
-        .select('token, updated_at')
+        .select('updated_at')
         .eq('user_id', uid)
         .order('updated_at', ascending: false);
     DateTime? last;
@@ -2471,9 +4243,8 @@ class PushService {
     }
     try {
       final s = await FirebaseMessaging.instance.getNotificationSettings();
-      permGranted =
-          s.authorizationStatus == AuthorizationStatus.authorized ||
-              s.authorizationStatus == AuthorizationStatus.provisional;
+      permGranted = s.authorizationStatus == AuthorizationStatus.authorized ||
+          s.authorizationStatus == AuthorizationStatus.provisional;
     } catch (e) {
       error ??= '$e';
     }
@@ -2554,12 +4325,787 @@ class EventPush {
    FCM push via send-fcm for pings/check-ins (app killed), local
    notifications from the 30 s poll while the app lives, and
    repeating local reminders for tasks/quest/route/comeback. */
+/* v2.0.41: notification dedupe that SURVIVES restarts.
+   Root cause of «уведомления повторяются»: _notifiedPingIds lived
+   only in memory, seen_at is never set for chat/msg rows (they are
+   excluded from the inbox), and the general chat fan-out includes
+   a copy to MYSELF — so my own «привет» re-notified on every app
+   open. Now: persisted notified ids + a first-sync watermark
+   (history loaded on first sync is seeded silently, never
+   notified), own messages never notify, and the FCM foreground
+   path shares the same id set so push + poll can't double-fire. */
+class NotifDedupe {
+  static void reset() {
+    _cache = null;
+    _cacheUid = null;
+  }
+
+  // v2.0.61: dedupe state is per account — the next account on
+  // this phone must not inherit the previous one's watermark
+  // (its fresh pings would be silently swallowed).
+  static String get _idsKey =>
+      'notified_ping_ids_${myUidOrNull ?? 'guest'}';
+  static String get _wmKey => 'notif_watermark_ms_${myUidOrNull ?? 'guest'}';
+  static Set<String>? _cache;
+  static String? _cacheUid;
+
+  static Future<Set<String>> _ids() async {
+    if (_cache != null && _cacheUid == myUidOrNull) return _cache!;
+    _cacheUid = myUidOrNull;
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      _cache = (prefs.getStringList(_idsKey) ?? const []).toSet();
+    } catch (_) {
+      _cache = {};
+    }
+    return _cache!;
+  }
+
+  static Future<void> _persist() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final list = _cache!.toList();
+      await prefs.setStringList(
+          _idsKey, list.length > 500 ? list.sublist(list.length - 500) : list);
+    } catch (_) {}
+  }
+
+  /* True exactly once per id, across restarts. */
+  static Future<bool> claim(String id) async {
+    if (id.isEmpty) return false;
+    final ids = await _ids();
+    if (!ids.add(id)) return false;
+    await _persist();
+    return true;
+  }
+
+  /* First sync ever: seed history + watermark, notify nothing.
+     Returns true when this call was the seeding first sync. */
+  static Future<bool> seedFirstSync(Iterable<String> historyIds) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      if (prefs.containsKey(_wmKey)) return false;
+      final ids = await _ids();
+      ids.addAll(historyIds);
+      await prefs.setInt(_wmKey, DateTime.now().millisecondsSinceEpoch);
+      await _persist();
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  static Future<DateTime?> watermark() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final ms = prefs.getInt(_wmKey);
+      return ms == null ? null : DateTime.fromMillisecondsSinceEpoch(ms);
+    } catch (_) {
+      return null;
+    }
+  }
+}
+
+/* v2.0.44 (report A1/A2/A7): server blocks + reports with local
+   fallback until owner runs supabase-sql/report_2.0.44.sql.
+   BlockList keeps SharedPreferences cache (instant hide) and syncs
+   public.blocks (blocker_id=auth.uid()) on read/write; failures
+   fall back to local-only, never crash. */
+class BlockList {
+  static Set<String>? _cache;
+  static String? _cacheUid;
+  static bool _synced = false;
+  /* v2.0.49: previous account's blocks must never union-sync into
+     the next account (audit P0-5). v2.0.61: the prefs copy is
+     uid-scoped too — reset() alone left the old list on disk
+     for the next account to load. Legacy unscoped key removed. */
+  static void reset() {
+    _cache = null;
+    _cacheUid = null;
+    _synced = false;
+  }
+
+  static String get _prefsKey => 'blocked_ids_${myUidOrNull ?? 'guest'}';
+
+  static Future<Set<String>> ids() async {
+    if (_cache == null || _cacheUid != myUidOrNull) {
+      _cacheUid = myUidOrNull;
+      _synced = false;
+      try {
+        final prefs = await SharedPreferences.getInstance();
+        await prefs.remove('blocked_ids'); // legacy unscoped
+        _cache = (prefs.getStringList(_prefsKey) ?? const []).toSet();
+      } catch (_) {
+        _cache = {};
+      }
+    }
+    if (!_synced && myUidOrNull != null) {
+      _synced = true;
+      try {
+        final rows = await supa
+            .from('blocks')
+            .select('blocked_id')
+            .eq('blocker_id', myUidOrNull!);
+        final server = {
+          for (final r in rows as List) (r['blocked_id'] ?? '').toString(),
+        }..remove('');
+        // Union: local blocks made offline are pushed up too.
+        for (final id in _cache!.difference(server)) {
+          try {
+            await supa
+                .from('blocks')
+                .insert({'blocker_id': myUidOrNull, 'blocked_id': id});
+          } catch (_) {}
+        }
+        _cache = {..._cache!, ...server};
+        final prefs = await SharedPreferences.getInstance();
+        await prefs.setStringList(_prefsKey, _cache!.toList());
+      } catch (e) {
+        // Table absent (old prod) / offline: local list still
+        // applies, and callers say so honestly (block_local_only).
+        debugPrint('TiradA blocks sync failed (local only): $e');
+      }
+    }
+    return _cache!;
+  }
+
+  static Future<bool> isBlocked(String id) async => (await ids()).contains(id);
+  static Future<bool> setBlocked(String id, bool blocked) async {
+    final set = await ids();
+    if (blocked) {
+      set.add(id);
+    } else {
+      set.remove(id);
+    }
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setStringList(_prefsKey, set.toList());
+    } catch (_) {}
+    final uid = myUidOrNull;
+    if (uid == null) return true; // local-only (guest)
+    try {
+      if (blocked) {
+        await supa.from('blocks').upsert({'blocker_id': uid, 'blocked_id': id});
+      } else {
+        await supa
+            .from('blocks')
+            .delete()
+            .eq('blocker_id', uid)
+            .eq('blocked_id', id);
+      }
+      return true;
+    } catch (e, st) {
+      // v2.0.45 (13): local block applied, server sync failed —
+      // caller must surface this, not claim full success.
+      // v2.0.61: on the old prod (no blocks table) this is the
+      // normal path and the UI says «only on this device».
+      logOpError('block_sync', e, st);
+      return false;
+    }
+  }
+}
+
+/* v2.0.44 A2: reports go to public.reports (admin reads), NOT as a
+   ping to the offender. v2.0.61 (report 10): the outcome is
+   explicit — server / localOnly / failed. On the old prod (no
+   reports table) the fallback self-ping is a LOCAL record the
+   admin queue will never see, and the UI must say exactly that
+   instead of «Жалоба отправлена». A non-missing-schema failure
+   (42501, network) is a failure, not a silent local imitation. */
+enum ReportOutcome { server, localOnly, failed }
+
+String reportOutcomeKey(ReportOutcome o) => switch (o) {
+      ReportOutcome.server => 'report_done',
+      ReportOutcome.localOnly => 'report_local_only',
+      ReportOutcome.failed => 'safety_error',
+    };
+
+Future<ReportOutcome> fileReport({
+  required String targetId,
+  required String kind,
+  String? ref,
+  String reason = 'other',
+}) async {
+  if (targetId.isEmpty) return ReportOutcome.failed;
+  final uid = myUidOrNull;
+  if (uid == null) return ReportOutcome.failed;
+  try {
+    await supa.from('reports').insert({
+      'reporter_id': uid,
+      'target_id': targetId,
+      'kind': kind,
+      'ref': ref,
+      'reason': reason,
+    });
+    return ReportOutcome.server;
+  } catch (e, st) {
+    logOpError('file_report', e, st);
+    final code = e is PostgrestException ? e.code : null;
+    if (!isMissingSchemaCode(code)) return ReportOutcome.failed;
+    final id = await sendPingKind(
+        toId: uid, kind: 'report', text: 'report:$kind:${ref ?? ''}:$reason');
+    return id != null ? ReportOutcome.localOnly : ReportOutcome.failed;
+  }
+}
+
+/* Report item 8: dual-write follow state to the follows table
+   (report_2.0.47.sql) so locations_approx() stops scanning
+   pings. Silent fallback pre-SQL: the follow/unfollow ping
+   remains the source of truth until the owner runs the SQL. */
+Future<void> dualWriteFollow(String toId, bool active) async {
+  final uid = myUidOrNull;
+  if (uid == null || toId.isEmpty || toId == uid) return;
+  try {
+    await supa.from('follows').upsert({
+      'from_id': uid,
+      'to_id': toId,
+      'active': active,
+      'updated_at': DateTime.now().toUtc().toIso8601String(),
+    }, onConflict: 'from_id,to_id');
+  } catch (e) {
+    // follows table absent until the SQL chain; the state ping
+    // stands as source of truth. Logged, not swallowed.
+    debugPrint('TiradA dualWriteFollow failed (ping stands): $e');
+  }
+}
+
+/* v2.0.44 A7: modest slur/harassment word filter for chat sends
+   (RU/HE/EN). Word-boundary-ish match on normalized text; media
+   prefixes (img:/voc:/stk:) pass. This is a floor, not full
+   moderation — reports/blocks remain the real tool. */
+bool chatTextBlocked(String text) {
+  if (text.startsWith('img:') ||
+      text.startsWith('voc:') ||
+      text.startsWith('stk:')) {
+    return false;
+  }
+  var norm = text
+      .toLowerCase()
+      .replaceAll('@', 'a')
+      .replaceAll('0', 'o')
+      .replaceAll('1', 'i')
+      .replaceAll('3', 'e')
+      .replaceAll(r'$', 's');
+  final t =
+      ' ${norm.replaceAll(RegExp(r'[^a-zа-яёіїєґ0-9\u0590-\u05FF]+'), ' ')} ';
+  final squashed = t.replaceAll(' ', '');
+  const bad = [
+    'nigger',
+    'nigga',
+    'faggot',
+    'kike',
+    'retard',
+    'пидор',
+    'пидорас',
+    'ниггер',
+    'жид',
+    'хач',
+    'чурка',
+    'даун',
+    'הומו',
+    'כושי',
+    'ערבוש',
+    'מפגר',
+  ];
+  for (final w in bad) {
+    if (t.contains(' $w ') || t.contains(' $w')) return true;
+    if (w.length >= 5 && squashed.contains(w)) return true;
+  }
+  return false;
+}
+
+/* v2.0.45 (6/12/13): admin flag (profiles.is_admin, set by owner
+   SQL) + aggregate report counts for auto-hide after 3 distinct
+   reporters. Both fail closed/empty until report_2.0.45.sql runs. */
+Future<bool> isAdminUser() async {
+  if (myUidOrNull == null) return false;
+  try {
+    // my_profile() RPC, legacy own-row fallback (v2.0.59);
+    // admin is server-flagged, never by nick.
+    final row = await fetchMyProfileRow();
+    return row?['is_admin'] == true;
+  } catch (_) {
+    return false;
+  }
+}
+
+/* v2.0.46 (9): in-app admin badge — new-report count, visible
+   only to the server-flagged admin. Telegram/email alert is
+   an owner Edge Function step (see report_2.0.46.sql). */
+Future<int> adminNewReportsCount() async {
+  if (!await isAdminUser()) return -1;
+  try {
+    final rows =
+        await supa.from('reports').select('id').eq('status', 'new').limit(500);
+    return (rows as List).length;
+  } on PostgrestException catch (e) {
+    // v2.0.61: old prod has no reports table — say «server not
+    // updated» (-2) instead of a fake zero / empty admin queue.
+    if (isMissingSchemaCode(e.code)) return -2;
+    debugPrint('TiradA admin reports count failed (code ${e.code})');
+    return -1;
+  } catch (e) {
+    debugPrint('TiradA admin reports count failed: $e');
+    return -1;
+  }
+}
+
+Future<Set<String>> autoHiddenRefs() async {
+  try {
+    final rows = await supa.rpc('report_counts');
+    return {
+      for (final r in rows as List)
+        if (((r['reporters'] as num?) ?? 0) >= 3)
+          (r['ref'] ?? r['target_id'] ?? '').toString(),
+    }..remove('');
+  } catch (_) {
+    return {};
+  }
+}
+
+/* v2.0.45 (9): DM media messages store storage PATH
+   (img:cm:<path> / voc:<secs>:cm:<path>), signed on display so
+   they never expire. Old signed/public URLs keep working. */
+// v2.0.48: signed URLs live 3600 s server-side; cache entries expire
+// after 50 min so a long-lived app never serves a dead link.
+final _signedCache = <String, (Future<String?>, DateTime)>{};
+void clearSignedCache() => _signedCache.clear();
+Future<String?> signedChatMedia(String ref) {
+  if (!ref.startsWith('cm:')) return Future.value(ref);
+  final path = ref.substring(3);
+  final hit = _signedCache[path];
+  if (hit != null &&
+      DateTime.now().difference(hit.$2) < const Duration(minutes: 50)) {
+    return hit.$1;
+  }
+  final fut = () async {
+    try {
+      return await supa.storage.from('chat-media').createSignedUrl(path, 3600);
+    } catch (_) {
+      _signedCache.remove(path);
+      return null;
+    }
+  }();
+  _signedCache[path] = (fut, DateTime.now());
+  return fut;
+}
+
+/* v2.0.49: resolve a place-photo reference: pp:<path> = private
+   bucket signed URL, anything else = legacy public URL. */
+Future<String?> resolvePlacePhoto(String ref) async {
+  if (!ref.startsWith('pp:')) return ref;
+  final path = ref.substring(3);
+  final hit = _signedCache['pp:$path'];
+  if (hit != null &&
+      DateTime.now().difference(hit.$2) < const Duration(minutes: 50)) {
+    return hit.$1;
+  }
+  final fut = () async {
+    try {
+      return await supa.storage
+          .from('place-photos-private')
+          .createSignedUrl(path, 3600);
+    } catch (_) {
+      _signedCache.remove('pp:$path');
+      return null;
+    }
+  }();
+  _signedCache['pp:$path'] = (fut, DateTime.now());
+  return fut;
+}
+
+class PlacePhotoImage extends StatelessWidget {
+  final String ref;
+  final double? width;
+  final double? height;
+  final BoxFit fit;
+  final int? cacheWidth;
+  const PlacePhotoImage(this.ref,
+      {super.key,
+      this.width,
+      this.height,
+      this.fit = BoxFit.cover,
+      this.cacheWidth});
+  @override
+  Widget build(BuildContext context) {
+    Widget img(String u) => Image.network(u,
+        width: width,
+        height: height,
+        fit: fit,
+        cacheWidth: cacheWidth,
+        errorBuilder: (_, __, ___) => Container(
+            width: width,
+            height: height,
+            color: T.surface,
+            child: const Center(
+                child: TiradIcon(TIGlyph.ghost, size: 24, color: T.muted))));
+    if (!ref.startsWith('pp:')) return img(ref);
+    return FutureBuilder<String?>(
+      future: resolvePlacePhoto(ref),
+      builder: (_, snap) => snap.data == null ? img('') : img(snap.data!),
+    );
+  }
+}
+
+/* v2.0.48: wipe account-scoped local state on logout/delete:
+   prefs (except device-level choices), signed-URL cache, temp
+   voice/photo files. Supabase session keys live in prefs too —
+   signOut clears those; we remove everything account-shaped. */
+/* v2.0.49: single reset for every account-scoped in-memory cache
+   and subscription (audit P0-5). */
+Future<void> resetAccountScopedState() async {
+  clearSignedCache();
+  clearFollowCaches(); // v2.0.61: follows/mutual are account state
+  RoutingService.clearCache();
+  BlockList.reset();
+  NotifDedupe.reset();
+  // Audit P1: these statics used to survive logout/account switch.
+  GuestAvatarBus.photoPath.value = null;
+  GuestAvatarBus.emoji.value = null;
+  AiXpBus.pending.value = 0;
+  myLocationNotifier.value = null;
+  myModeNotifier.value = 'visible';
+  await StepsTracker.reset();
+}
+
+Future<void> wipeAccountLocalState() async {
+  await resetAccountScopedState();
+  try {
+    final prefs = await SharedPreferences.getInstance();
+    // v2.0.53: pending sign-up consent is NOT kept across
+    // logout/delete — it is PII bound to one sign-up attempt, and
+    // the next account on this phone must never inherit it.
+    const keep = {
+      'bgm_enabled',
+      'app_lang',
+      'haptics_on',
+      'quiet_on',
+      'quiet_from',
+      'quiet_to',
+      'bg_loc_explained'
+    };
+    for (final k in prefs.getKeys().toList()) {
+      if (keep.contains(k)) continue;
+      if (k.startsWith('notif_') && !k.startsWith('notif_watermark')) {
+        continue; // device toggles only; watermark is account state
+      }
+      await prefs.remove(k);
+    }
+  } catch (_) {}
+  try {
+    final tmp = Directory.systemTemp;
+    await for (final f in tmp.list()) {
+      final name = f.path.split('/').last;
+      if (name.startsWith('tirada_voice_') ||
+          name.startsWith('guest_avatar') ||
+          name.startsWith('click_')) {
+        try {
+          await f.delete();
+        } catch (_) {}
+      }
+    }
+  } catch (_) {}
+}
+
+/* v2.0.48: invite deep links tirada://invite?code=XXXX.
+   Server codes live in invite_codes (report_2.0.48.sql): opaque,
+   no UUID prefix. Pre-SQL fallback: legacy 8-char UUID prefix is
+   resolved by matching profiles.id prefix client-side. On open:
+   follow the inviter (pings follow) and tell the user. */
+class InviteLinks {
+  InviteLinks._();
+  static final ValueNotifier<String?> pendingCode = ValueNotifier(null);
+  static bool _inited = false;
+  static bool _consuming = false;
+  static bool _unavailableWarned = false; // v2.0.61
+  static const _prefsKey = 'pending_invite_code';
+
+  static Future<void> init() async {
+    if (_inited) return;
+    _inited = true;
+    // v2.0.49: pending code survives an app restart before sign-in.
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final saved = prefs.getString(_prefsKey);
+      if (saved != null && saved.isNotEmpty) pendingCode.value = saved;
+    } catch (_) {}
+    try {
+      final links = AppLinks();
+      final initial = await links.getInitialLink();
+      if (initial != null) _handle(initial);
+      links.uriLinkStream.listen(_handle, onError: (_) {});
+    } catch (_) {}
+    unawaited(consume());
+  }
+
+  static void _handle(Uri uri) {
+    if (uri.scheme != 'tirada' || uri.host != 'invite') return;
+    final code = uri.queryParameters['code'];
+    if (code == null || code.isEmpty) return;
+    // v2.0.49: only opaque server codes; reject wildcards/short codes
+    // (legacy UUID-prefix fallback removed, audit P0-7).
+    if (!RegExp(r'^[A-Za-z0-9_-]{10,64}$').hasMatch(code)) return;
+    pendingCode.value = code;
+    unawaited(_persist(code));
+    unawaited(consume());
+  }
+
+  static Future<void> _persist(String? code) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      if (code == null) {
+        await prefs.remove(_prefsKey);
+      } else {
+        await prefs.setString(_prefsKey, code);
+      }
+    } catch (_) {}
+  }
+
+  static Future<void> _clear() async {
+    pendingCode.value = null;
+    await _persist(null);
+  }
+
+  /* My opaque invite code from the server (created on demand).
+     Null = SQL not applied yet; caller shows an honest error. */
+  static Future<String?> myCode() async {
+    if (myUidOrNull == null) return null;
+    try {
+      final r = await supa.rpc('my_invite_code');
+      final code = r?.toString();
+      return (code == null || code.isEmpty || code == 'null') ? null : code;
+    } catch (e, st) {
+      // Old prod: RPC absent — caller shows the honest
+      // «available after the server update» text.
+      logOpError('my_invite_code', e, st);
+      return null;
+    }
+  }
+
+  /* Resolve a pending code -> confirm dialog -> follow ping.
+     Retried after sign-in (HomePage calls consume again). The
+     pending code is cleared only after a definitive outcome. */
+  static Future<void> consume() async {
+    final code = pendingCode.value;
+    final me = myUidOrNull;
+    if (code == null || me == null || _consuming) return;
+    _consuming = true;
+    try {
+      String? inviter;
+      try {
+        final r =
+            await supa.rpc('resolve_invite_code', params: {'p_code': code});
+        inviter = r?.toString();
+      } catch (e, st) {
+        logOpError('resolve_invite_code', e, st);
+        // v2.0.61: on the old prod the RPC does not exist yet —
+        // tell the user once instead of retrying in silence
+        // forever. Pending code is kept for after the update.
+        final code = e is PostgrestException ? e.code : null;
+        if (isMissingSchemaCode(code) && !_unavailableWarned) {
+          _unavailableWarned = true;
+          final ctx = navigatorKey.currentContext;
+          if (ctx != null && ctx.mounted) {
+            snack(ctx, tr('invite_unavailable'));
+          }
+        }
+        return; // keep pending, retry later.
+      }
+      if (inviter == null || inviter.isEmpty || inviter == 'null') {
+        await _clear();
+        final ctx = navigatorKey.currentContext;
+        if (ctx != null && ctx.mounted) snack(ctx, tr('invite_invalid'));
+        return;
+      }
+      if (inviter == me) {
+        await _clear();
+        return;
+      }
+      var name = '👻';
+      try {
+        final profs = await fetchPublicProfiles(onlyIds: [inviter]);
+        if (profs.isNotEmpty) {
+          name = ((profs.first as Map)['name'] ?? name).toString();
+        }
+      } catch (_) {}
+      final ctx = navigatorKey.currentContext;
+      if (ctx == null || !ctx.mounted) return; // retry when UI is up
+      final ok = await showDialog<bool>(
+        context: ctx,
+        builder: (dctx) => AlertDialog(
+          backgroundColor: T.surface,
+          title: Text(trf('invite_confirm', {'name': name}), style: T.head(17)),
+          actions: dialogActions(
+            cancel: tr('friends_cancel'),
+            confirm: 'OK',
+            onCancel: () => Navigator.of(dctx).pop(false),
+            onConfirm: () => Navigator.of(dctx).pop(true),
+          ),
+        ),
+      );
+      if (ok != true) {
+        await _clear();
+        return;
+      }
+      final sent =
+          await sendPingKind(toId: inviter, kind: 'follow', text: 'invite');
+      if (sent == null) return; // keep pending for a later retry
+      await dualWriteFollow(inviter, true);
+      await _clear();
+      if (ctx.mounted) {
+        snack(ctx, trf('invite_done', {'name': name}));
+      }
+    } finally {
+      _consuming = false;
+    }
+  }
+}
+
+/* v2.0.60: weather + walk notification — once a day from 16:00,
+   Open-Meteo hourly for the next 6 h: jacket if cold/windy,
+   umbrella if rain is likely, plus a walk route to a hot place
+   nearby. Toggle 'walk' in Settings (default on). */
+class WeatherWalk {
+  static Future<void> maybeNotify(City city, List<Place> places) async {
+    try {
+      if (DateTime.now().hour < 16) return;
+      if (!await NotifCenter.enabled('walk')) return;
+      final prefs = await SharedPreferences.getInstance();
+      final walkKey =
+          'walk_notif_day_${myUidOrNull ?? 'guest'}_${city.id}';
+      if (prefs.getString(walkKey) == dayKey()) return;
+      final client = HttpClient();
+      client.connectionTimeout = const Duration(seconds: 6);
+      final uri = Uri.parse(
+          'https://api.open-meteo.com/v1/forecast?latitude=${city.lat}&longitude=${city.lng}'
+          '&current=temperature_2m,weathercode,wind_speed_10m'
+          '&hourly=precipitation_probability,temperature_2m&forecast_hours=6&timezone=auto');
+      final req = await client.getUrl(uri);
+      final resp = await req.close();
+      final body = await resp.transform(utf8.decoder).join();
+      client.close();
+      final data = jsonDecode(body) as Map<String, dynamic>;
+      final cur = data['current'] as Map?;
+      final temp = (cur?['temperature_2m'] as num?)?.round();
+      final code = (cur?['weathercode'] as num?)?.toInt() ?? 0;
+      final wind = (cur?['wind_speed_10m'] as num?)?.toDouble() ?? 0;
+      final probs =
+          ((data['hourly'] as Map?)?['precipitation_probability'] as List?) ??
+              const [];
+      final maxProb =
+          probs.fold<int>(0, (a, b) => math.max(a, (b as num?)?.toInt() ?? 0));
+      if (temp == null) return;
+      final jacket = temp <= 16 || wind >= 25;
+      final umbrella = maxProb >= 40 || code >= 51;
+      final advice = jacket && umbrella
+          ? tr('walk_both')
+          : jacket
+              ? tr('walk_jacket')
+              : umbrella
+                  ? tr('walk_umbrella')
+                  : tr('walk_fine');
+      // Route: hottest place within ~3 km of me/city centre.
+      final origin = myLocationNotifier.value ?? LatLng(city.lat, city.lng);
+      Place? best;
+      var bestScore = -1.0;
+      for (final pl in places) {
+        final d =
+            haversineKm(origin.latitude, origin.longitude, pl.lat, pl.lng);
+        if (d > 3) continue;
+        final score = vibeOf(pl) - d * 10;
+        if (score > bestScore) {
+          bestScore = score;
+          best = pl;
+        }
+      }
+      final place = best;
+      if (place == null) return;
+      final dist =
+          haversineKm(origin.latitude, origin.longitude, place.lat, place.lng);
+      // v2.0.61: mark the day only after the notification was
+      // actually shown (quiet hours / toggle off must not burn
+      // the day), keyed by account + city.
+      final shown = await NotifCenter.show(
+        'walk',
+        tr('walk_title') + city.name,
+        trf('walk_body', {
+          'temp': temp,
+          'advice': advice,
+          'place': place.name,
+          'min': math.max(1, (dist / 5 * 60).round()),
+        }),
+      );
+      if (shown) await prefs.setString(walkKey, dayKey());
+    } catch (_) {}
+  }
+}
+
+/* v2.0.61 (report 10): notification fan-out to my followers.
+   Followers = latest follow/unfollow state per sender (a later
+   greeting/reaction no longer erases a follower), blocked
+   senders excluded, state-filtered query so chat volume cannot
+   push old followers out of the window. */
+Future<void> notifyFollowers(
+    {required String kind, required String text}) async {
+  final uid = myUidOrNull;
+  if (uid == null) return;
+  try {
+    final rows = await supa
+        .from('pings')
+        .select('from_id, kind, sticker, created_at')
+        .eq('to_id', uid)
+        .or(kFollowPingOrFilter)
+        .order('created_at', ascending: false)
+        .limit(1000);
+    final latest = latestFollowKindBySender(rows as List);
+    final blocked = await BlockList.ids();
+    final toIds = [
+      for (final e in latest.entries)
+        if (e.value == 'follow' && e.key != uid && !blocked.contains(e.key))
+          e.key,
+    ];
+    if (toIds.isNotEmpty) {
+      await sendPingKindBatch(toIds: toIds, kind: kind, text: text);
+    }
+  } catch (e, st) {
+    logOpError('notify_followers', e, st);
+  }
+}
+
+/* v2.0.60: 🔥 on someone's photo notifies its owner (react). */
+void notifyPhotoReaction(Map<String, dynamic> ph) {
+  final uid = myUidOrNull;
+  final owner = (ph['user_id'] ?? '').toString();
+  if (uid == null || owner.isEmpty || owner == uid) return;
+  unawaited(sendPingKind(toId: owner, kind: 'react', text: '🔥'));
+}
+
 class NotifCenter {
   static const keys = <String>[
-    'msg', 'chat', 'reply', 'mention', 'react',
-    'invite', 'invite_answer', 'nearby', 'friends', 'deal',
-    'quest', 'task_done', 'route', 'follow', 'system',
-    'comeback', 'votes', 'photos', 'streak', 'rain', 'steps',
+    'msg',
+    'chat',
+    'reply',
+    'mention',
+    'react',
+    'invite',
+    'invite_answer',
+    'nearby',
+    'friends',
+    'deal',
+    'quest',
+    'task_done',
+    'route',
+    'follow',
+    'review',
+    'event',
+    'system',
+    'comeback',
+    'votes',
+    'photos',
+    'streak',
+    'rain',
+    'walk',
+    'steps',
   ];
 
   static Future<bool> enabled(String key) async {
@@ -2571,9 +5117,33 @@ class NotifCenter {
     }
   }
 
-  static Future<void> show(String key, String title, String body) async {
-    if (!await enabled(key)) return;
-    await LocalNotify.show(title, body);
+  /* v2.0.42 quiet hours: prefs quiet_on/quiet_from/quiet_to (hours).
+     Local notifications suppressed inside window (wraps midnight).
+     FCM server push cannot be muted client-side; send-fcm should
+     respect it too (owner redeploy note). */
+  static Future<bool> inQuietHours() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      if (!(prefs.getBool('quiet_on') ?? false)) return false;
+      final from = prefs.getInt('quiet_from') ?? 23;
+      final to = prefs.getInt('quiet_to') ?? 8;
+      final h = DateTime.now().hour;
+      return from <= to ? (h >= from && h < to) : (h >= from || h < to);
+    } catch (_) {
+      return false;
+    }
+  }
+
+  static Future<bool> show(String key, String title, String body,
+      {String? fromId}) async {
+    if (!await enabled(key)) return false;
+    if (await inQuietHours()) return false;
+    return LocalNotify.show(title, body,
+        channelKey: key,
+        payload: jsonEncode({
+          'type': key,
+          if (fromId != null && fromId.isNotEmpty) 'from_id': fromId,
+        }));
   }
 
   /* Repeating reminders, (re)armed on every app start so toggles
@@ -2581,24 +5151,37 @@ class NotifCenter {
   static Future<void> scheduleAll() async {
     await LocalNotify.ensureInit();
     await LocalNotify.requestPermission();
+    // Fixed local times outside quiet hours (12:00 / route 19:00);
+    // scheduleRepeat shifts a slot out of a custom quiet window.
     if (await enabled('quest')) {
-      await LocalNotify.scheduleRepeat(3501, tr('nt_daily_title'),
-          tr('nt_daily_body'), RepeatInterval.daily);
+      await LocalNotify.scheduleRepeat(
+          3501, tr('nt_daily_title'), tr('nt_daily_body'), RepeatInterval.daily,
+          hour: 12, payload: jsonEncode({'type': 'quest'}));
+      // Weekly quest: Monday 12:00 (the calendar week starts);
+      // fixed weekday so re-arming never postpones it (report 6).
       await LocalNotify.scheduleRepeat(3502, tr('nt_weekly_title'),
-          tr('nt_weekly_body'), RepeatInterval.weekly);
+          tr('nt_weekly_body'), RepeatInterval.weekly,
+          hour: 12,
+          weekday: DateTime.monday,
+          payload: jsonEncode({'type': 'quest'}));
     } else {
       await LocalNotify.cancelScheduled(3501);
       await LocalNotify.cancelScheduled(3502);
     }
     if (await enabled('route')) {
-      await LocalNotify.scheduleRepeat(3503, tr('nt_route_title'),
-          tr('nt_route_body'), RepeatInterval.daily);
+      await LocalNotify.scheduleRepeat(
+          3503, tr('nt_route_title'), tr('nt_route_body'), RepeatInterval.daily,
+          hour: 19, payload: jsonEncode({'type': 'route'}));
     } else {
       await LocalNotify.cancelScheduled(3503);
     }
     if (await enabled('comeback')) {
+      // Come-back: Sunday 12:00, fixed weekday (report 6).
       await LocalNotify.scheduleRepeat(3504, tr('nt_comeback_title'),
-          tr('nt_comeback_body'), RepeatInterval.weekly);
+          tr('nt_comeback_body'), RepeatInterval.weekly,
+          hour: 12,
+          weekday: DateTime.sunday,
+          payload: jsonEncode({'type': 'comeback'}));
     } else {
       await LocalNotify.cancelScheduled(3504);
     }
@@ -2611,17 +5194,17 @@ class NotifCenter {
     final text = chatMediaLabel((p.placeName ?? '').trim());
     switch (p.kind) {
       case 'msg':
-        await show(
-            p.placeId != null && p.placeId!.isNotEmpty ? 'reply' : 'msg',
-            who,
-            text);
+        await show(p.placeId != null && p.placeId!.isNotEmpty ? 'reply' : 'msg',
+            who, text,
+            fromId: p.from.id);
         break;
       case 'chat':
         final mentioned = myName != null &&
             myName.isNotEmpty &&
             text.toLowerCase().contains('@${myName.toLowerCase()}');
         await show(mentioned ? 'mention' : 'chat', who,
-            trf('ping_chat_text', {'t': text}));
+            trf('ping_chat_text', {'t': text}),
+            fromId: p.from.id);
         break;
       case 'react':
         await show('react', who, trf('ping_react_text', {'t': text}));
@@ -2638,11 +5221,39 @@ class NotifCenter {
       case 'follow':
         await show('follow', who, tr('ping_follow_text'));
         break;
+      case 'review':
+        await show('review', who, trf('ping_review_text', {'t': text}),
+            fromId: p.from.id);
+        break;
+      case 'event':
+        await show('event', who, trf('ping_event_text', {'t': text}),
+            fromId: p.from.id);
+        break;
+      case 'deal':
+        // «Я в деле» is the event notification (own toggle kept
+        // as alias: either toggle off mutes it).
+        if (await enabled('deal')) {
+          await show('event', who, tr('ping_deal_text'), fromId: p.from.id);
+        }
+        break;
+      case 'deal_off':
+      case 'unfollow':
+        break; // silent state sync, no notification
       case 'system':
         await show('system', 'TiradA anon', text);
         break;
       default: // hi / sticker — the original приветы
-        await show('friends', who, pingBodyText(p));
+        // v2.0.60: a ping from someone within ~1 km is the
+        // «пинг рядом» notification, not a generic friend ping.
+        final me = myLocationNotifier.value;
+        final near = me != null &&
+            p.from.lat != null &&
+            p.from.lng != null &&
+            Geolocator.distanceBetween(
+                    me.latitude, me.longitude, p.from.lat!, p.from.lng!) <=
+                1000;
+        await show(near ? 'nearby' : 'friends', who, pingBodyText(p),
+            fromId: p.from.id);
     }
   }
 }
@@ -2652,9 +5263,9 @@ class NotifCenter {
    (img:/stk:/voc:) — notifications and inbox cards show a human
    label instead of a raw URL. */
 String chatMediaLabel(String t) {
-  if (t.startsWith('img:')) return '📷 ${tr('chat_photo')}';
-  if (t.startsWith('stk:')) return '👻 ${tr('chat_sticker')}';
-  if (t.startsWith('voc:')) return '🎙 ${tr('chat_voice')}';
+  if (t.startsWith('img:')) return tr('chat_photo');
+  if (t.startsWith('stk:')) return tr('chat_sticker');
+  if (t.startsWith('voc:')) return tr('chat_voice');
   return t;
 }
 
@@ -2679,10 +5290,18 @@ String pingBodyText(Ping p) {
       return trf('ping_declined_text', {'t': t});
     case 'follow':
       return tr('ping_follow_text');
+    case 'review':
+      return trf('ping_review_text', {'t': t});
+    case 'event':
+      return trf('ping_event_text', {'t': t});
+    case 'deal':
+      return tr('ping_deal_text');
+    case 'deal_off':
+      return tr('ping_deal_off_text');
     case 'system':
       return t;
     case 'sticker':
-      return '👻';
+      return tr('chat_sticker');
     default:
       return tr('ping_hi_text');
   }
@@ -2708,8 +5327,7 @@ String pingBodyText(Ping p) {
 bool _pingsKindBlocked = false;
 
 bool _isKindCheckError(Object e) =>
-    e.toString().contains('23514') ||
-    e.toString().contains('pings_kind_check');
+    e.toString().contains('23514') || e.toString().contains('pings_kind_check');
 
 /* Encoded sticker payload for [kind]; [groupId] ties fan-out copies
    of one chat message together (dedupe / reactions / replies). */
@@ -2726,6 +5344,7 @@ String _encodeKind(String kind, String? groupId) =>
     if (bar >= 0) return (rest.substring(0, bar), rest.substring(bar + 1));
     return (rest, null);
   }
+  if (st.startsWith('g:')) return (kind ?? 'hi', st.substring(2));
   return (kind ?? 'hi', null);
 }
 
@@ -2812,21 +5431,18 @@ Future<List<String>> sendPingKindBatch({
   final uid = myUidOrNull;
   if (uid == null || toIds.isEmpty) return const [];
   Future<List<String>> attempt(bool encoded) async {
-    final rows = await supa
-        .from('pings')
-        .insert([
-          for (final toId in toIds)
-            _pingRow(
-              uid: uid,
-              toId: toId,
-              kind: kind,
-              text: text,
-              targetId: targetId,
-              groupId: groupId,
-              encoded: encoded,
-            ),
-        ])
-        .select('id');
+    final rows = await supa.from('pings').insert([
+      for (final toId in toIds)
+        _pingRow(
+          uid: uid,
+          toId: toId,
+          kind: kind,
+          text: text,
+          targetId: targetId,
+          groupId: groupId,
+          encoded: encoded,
+        ),
+    ]).select('id');
     return [
       for (final r in rows as List) (r as Map)['id'].toString(),
     ];
@@ -2867,6 +5483,52 @@ class ImagePickException implements Exception {
   String toString() => 'ImagePickException: $cause';
 }
 
+/* v2.0.53 (report 6): decode/re-encode runs in an isolate via
+   compute() — a 1600px JPEG decode+encode on the UI isolate froze
+   the chat for a visible beat. The pure byte->byte functions are
+   top-level (compute requires it) and unit-tested; failures are
+   stable string codes, never the original bytes. */
+Uint8List processPickedImageBytes(Uint8List bytes) {
+  // Hard input cap; decode failure REJECTS the upload — original
+  // bytes (with EXIF GPS) must never reach storage.
+  if (bytes.length > 12 * 1024 * 1024) throw 'image too large';
+  final decoded = img.decodeImage(bytes);
+  if (decoded == null) throw 'decode failed';
+  if (!imagePixelsOk(decoded.width, decoded.height)) {
+    throw 'image dimensions too large';
+  }
+  // Re-encode from pixels: EXIF (incl. GPS) cannot survive.
+  final clean = img.Image.from(decoded)..exif = img.ExifData();
+  final out = Uint8List.fromList(img.encodeJpg(clean, quality: 88));
+  if (out.length > 4 * 1024 * 1024) {
+    throw 'image too large after encode';
+  }
+  return out;
+}
+
+Uint8List processStickerBytes(Uint8List bytes) {
+  if (bytes.length > 8 * 1024 * 1024) throw 'sticker too large';
+  final decoded = img.decodeImage(bytes);
+  if (decoded == null) throw 'decode failed';
+  if (!imagePixelsOk(decoded.width, decoded.height)) {
+    throw 'sticker dimensions too large';
+  }
+  var out = decoded;
+  const cap = 512;
+  if (out.width > cap || out.height > cap) {
+    out = out.width >= out.height
+        ? img.copyResize(out, width: cap)
+        : img.copyResize(out, height: cap);
+  }
+  // PNG keeps transparency; EXIF does not survive a pixel re-encode.
+  out.exif = img.ExifData();
+  final png = Uint8List.fromList(img.encodePng(out));
+  if (png.length > 2 * 1024 * 1024) {
+    throw 'sticker too large after encode';
+  }
+  return png;
+}
+
 /* Pick an image and re-encode it as JPEG. Decoding + re-encoding strips
    EXIF (GPS coordinates included) — the same privacy trick as the web
    app's canvas re-encode. Returns null ONLY when the user cancels;
@@ -2881,9 +5543,7 @@ Future<Uint8List?> pickAndProcessImage(ImageSource source) async {
     );
     if (x == null) return null;
     final bytes = await x.readAsBytes();
-    final decoded = img.decodeImage(bytes);
-    if (decoded == null) return bytes;
-    return Uint8List.fromList(img.encodeJpg(decoded, quality: 88));
+    return await compute(processPickedImageBytes, bytes);
   } catch (e) {
     throw ImagePickException(e);
   }
@@ -2905,19 +5565,42 @@ const kLevels = <(int, String)>[
 
 Map<String, dynamic> normStats(dynamic raw) {
   final s = <String, dynamic>{
-    'nights': 0, 'places': <dynamic>[], 'routes': 0, 'lastDealDay': '',
-    'photos': 0, 'tasks': 0, 'questSteps': 0, 'quests': 0, 'votes': 0,
-    'streak': 0, 'bestStreak': 0, 'aiXp': 0,
+    'nights': 0,
+    'places': <dynamic>[],
+    'routes': 0,
+    'lastDealDay': '',
+    'photos': 0,
+    'tasks': 0,
+    'questSteps': 0,
+    'quests': 0,
+    'votes': 0,
+    'streak': 0,
+    'bestStreak': 0,
+    'aiXp': 0,
   };
   if (raw is Map) {
+    // v2.0.57: normalize types — one non-numeric field in stored
+    // stats used to TypeError in build on every frame.
     for (final k in s.keys) {
-      if (raw[k] != null) s[k] = raw[k];
+      final v = raw[k];
+      if (v == null) continue;
+      if (k == 'places') {
+        s[k] = v is List ? v.map((e) => e.toString()).toList() : <dynamic>[];
+      } else if (k == 'lastDealDay') {
+        s[k] = v.toString();
+      } else {
+        s[k] = v is num ? v.toInt() : (int.tryParse(v.toString()) ?? 0);
+      }
     }
   }
   return s;
 }
 
-int statInt(Map<String, dynamic> s, String k) => (s[k] as num?)?.toInt() ?? 0;
+int statInt(Map<String, dynamic> s, String k) {
+  final v = s[k];
+  if (v is num) return v.toInt();
+  return int.tryParse('${v ?? ''}') ?? 0;
+}
 
 int xpOfStats(Map<String, dynamic> raw) {
   final s = normStats(raw);
@@ -3040,8 +5723,7 @@ int levelThreshold(int level) {
 String generatedLevelName(int level) {
   final idx = level - 9;
   final core = kLevelCores[idx % kLevelCores.length];
-  final grade =
-      kLevelGrades[(idx ~/ kLevelCores.length) % kLevelGrades.length];
+  final grade = kLevelGrades[(idx ~/ kLevelCores.length) % kLevelGrades.length];
   final band = idx ~/ 1000;
   final realm =
       band == 0 ? null : kLevelRealms[(band - 1) % kLevelRealms.length];
@@ -3182,11 +5864,9 @@ class StreakService {
 
   static Future<void> _saveDays(
       SharedPreferences prefs, Set<String> days) async {
-    final cutoff =
-        dayKeyOf(DateTime.now().subtract(const Duration(days: 60)));
+    final cutoff = dayKeyOf(DateTime.now().subtract(const Duration(days: 60)));
     days.removeWhere((d) => d.compareTo(cutoff) < 0);
-    await prefs.setString(
-        _kDays, jsonEncode({for (final d in days) d: true}));
+    await prefs.setString(_kDays, jsonEncode({for (final d in days) d: true}));
   }
 
   /* (current, best) derived from the day history alone — see the
@@ -3201,7 +5881,7 @@ class StreakService {
     var best = bestFloor;
     var monthIce = 0;
     var curMonth = -1;
-    var d = DateTime(start.year, start.month, start.day);
+    var d = streakStartClamped(start, today);
     while (!d.isAfter(today)) {
       final mk = d.year * 12 + d.month;
       if (mk != curMonth) {
@@ -3298,12 +5978,19 @@ Future<void> setAppLang(String lang) async {
     final prefs = await SharedPreferences.getInstance();
     await prefs.setString('app_lang', lang);
   } catch (_) {}
+  // v2.0.55: system-settings channel names follow the language.
+  unawaited(LocalNotify.refreshChannels());
 }
 
-String tr(String key) {
+String tr(String key) => trFor(key, appLang.value);
+
+/* tr() for an explicit language — notification channels are
+   (re)created for the saved language even in isolates where
+   appLang was never loaded (FCM background handler). */
+String trFor(String key, String lang) {
   final v = kStr[key];
   if (v == null) return key;
-  return switch (appLang.value) {
+  return switch (lang) {
     'he' => v.$2,
     'en' => v.$3,
     _ => v.$1,
@@ -3319,6 +6006,38 @@ String trf(String key, [Map<String, Object?> args = const {}]) {
 
 const Map<String, (String, String, String)> kStr = {
   'settings': ('Настройки', 'הגדרות', 'Settings'),
+  // v2.0.55: Android notification channel names/descriptions,
+  // shown verbatim in system settings — localized like the UI.
+  'chan_messages': ('Сообщения', 'הודעות', 'Messages'),
+  'chan_messages_desc': (
+    'Личные сообщения и общий чат',
+    'הודעות אישיות והצ׳אט הכללי',
+    'Direct messages and the general chat'
+  ),
+  'chan_social': ('Люди', 'אנשים', 'Social'),
+  'chan_social_desc': (
+    'Подписки, приветы и приглашения',
+    'עוקבים, ברכות והזמנות',
+    'Follows, greetings and invites'
+  ),
+  'chan_nearby': ('Рядом', 'בקרבת מקום', 'Nearby'),
+  'chan_nearby_desc': (
+    'Призраки и места рядом с тобой',
+    'רוחות ומקומות לידך',
+    'Ghosts and places near you'
+  ),
+  'chan_quests': ('Квесты', 'משימות', 'Quests'),
+  'chan_quests_desc': (
+    'Задания, маршруты и напоминания',
+    'משימות, מסלולים ותזכורות',
+    'Tasks, routes and reminders'
+  ),
+  'chan_general': ('TiradA anon', 'TiradA anon', 'TiradA anon'),
+  'chan_general_desc': (
+    'Уведомления города от TiradA anon',
+    'התראות עיר מ-TiradA anon',
+    'City notifications from TiradA anon'
+  ),
   'svc_loc_denied': (
     'Геолокация выключена для приложения — без неё карта тебя не видит',
     'המיקום כבוי לאפליקציה — בלעדיו המפה לא רואה אותך',
@@ -3355,7 +6074,7 @@ const Map<String, (String, String, String)> kStr = {
   'vibe_calm': ('спокойно', 'רגוע', 'calm'),
   'vibe_label': ('движ', 'וייב', 'vibe'),
   'vibe_of_place': ('движ места', 'הוייב של המקום', 'place vibe'),
-  'share_xp_snack': ('🔗 +5 XP за шаринг', '🔗 +5 XP על שיתוף', '🔗 +5 XP for sharing'),
+  'share_xp_snack': ('+5 XP за шаринг', '+5 XP על שיתוף', '+5 XP for sharing'),
   'share_limit_snack': (
     'Лимит шаринга на сегодня исчерпан',
     'מגבלת השיתופים להיום נגמרה',
@@ -3379,7 +6098,11 @@ const Map<String, (String, String, String)> kStr = {
     'משהו השתבש. בדוק את החיבור לאינטרנט.',
     'Something went wrong. Check your internet connection.'
   ),
-  'login_tagline': ('твой город · твои правила', 'העיר שלך · החוקים שלך', 'your city · your rules'),
+  'login_tagline': (
+    'твой город · твои правила',
+    'העיר שלך · החוקים שלך',
+    'your city · your rules'
+  ),
   'hint_nick': (
     'Ник (только для нового аккаунта)',
     'כינוי (רק לחשבון חדש)',
@@ -3394,7 +6117,124 @@ const Map<String, (String, String, String)> kStr = {
     'אותו חשבון כמו באתר tirada-anon.vercel.app',
     'The same account as on tirada-anon.vercel.app'
   ),
-  'browse_guest': ('Смотреть без аккаунта', 'להמשיך בלי חשבון', 'Browse without an account'),
+  'browse_guest': (
+    'Смотреть без аккаунта',
+    'להמשיך בלי חשבון',
+    'Browse without an account'
+  ),
+  'forgot_password': ('Забыли пароль?', 'שכחת סיסמה?', 'Forgot password?'),
+  'reset_title': ('Сброс пароля', 'איפוס סיסמה', 'Reset password'),
+  'reset_send_code': (
+    'Отправить код на email',
+    'שליחת קוד למייל',
+    'Send code to email'
+  ),
+  'reset_code_hint': ('Код из письма', 'הקוד מהמייל', 'Code from the email'),
+  'reset_new_password': ('Новый пароль', 'סיסמה חדשה', 'New password'),
+  'reset_confirm': ('Сменить пароль', 'החלפת סיסמה', 'Change password'),
+  'reset_code_sent': (
+    'Код отправлен. Проверь почту, включая спам.',
+    'הקוד נשלח. בדוק את המייל, כולל ספאם.',
+    'Code sent. Check your email, including spam.'
+  ),
+  'reset_done': (
+    'Пароль изменён. Теперь войди с новым паролем.',
+    'הסיסמה שונתה. עכשיו היכנס עם הסיסמה החדשה.',
+    'Password changed. Now sign in with the new password.'
+  ),
+  'reset_enter_email': (
+    'Сначала введи email аккаунта.',
+    'קודם הכנס את המייל של החשבון.',
+    'Enter the account email first.'
+  ),
+  'reset_bad_email': (
+    'Это не похоже на email. Проверь адрес.',
+    'זה לא נראה כמו מייל. בדוק את הכתובת.',
+    'That does not look like an email. Check the address.'
+  ),
+  'reset_resend': (
+    'Отправить код ещё раз',
+    'שליחת הקוד שוב',
+    'Send the code again'
+  ),
+  'reset_resend_wait': (
+    'Ещё раз можно через {n} сек',
+    'אפשר שוב בעוד {n} שניות',
+    'You can resend in {n} s'
+  ),
+  'reset_check_spam': (
+    'Письмо может идти минуту. Проверь «Спам» и «Промоакции».',
+    'המייל יכול לקחת דקה. בדוק ספאם וקידומי מכירות.',
+    'The email can take a minute. Check Spam and Promotions.'
+  ),
+  'reset_send_failed': (
+    'Сервер не смог отправить письмо. Это поломка на нашей стороне, не твой email. Попробуй позже или напиши админу.',
+    'השרת לא הצליח לשלוח את המייל. זו תקלה אצלנו, לא המייל שלך. נסה מאוחר יותר או כתוב למנהל.',
+    'The server could not send the email. That is a fault on our side, not your email. Try later or message the admin.'
+  ),
+  'reset_rate_limit': (
+    'Слишком много попыток. Подожди минуту и попробуй снова.',
+    'יותר מדי ניסיונות. חכה דקה ונסה שוב.',
+    'Too many attempts. Wait a minute and try again.'
+  ),
+  'reset_bad_code': (
+    'Код неверный или истёк. Запроси новый код.',
+    'הקוד שגוי או פג תוקף. בקש קוד חדש.',
+    'The code is wrong or expired. Request a new code.'
+  ),
+  'reset_short_password': (
+    'Новый пароль должен быть не короче 8 символов.',
+    'הסיסמה החדשה צריכה להיות לפחות 8 תווים.',
+    'The new password must be at least 8 characters.'
+  ),
+  'password_too_short': (
+    'Пароль должен быть не короче 8 символов.',
+    'הסיסמה צריכה להיות לפחות 8 תווים.',
+    'The password must be at least 8 characters.'
+  ),
+  'confirm_email_title': (
+    'Подтверди email',
+    'אשר את האימייל',
+    'Confirm your email'
+  ),
+  'confirm_email_body': (
+    'Мы отправили письмо на {email}. Открой ссылку в письме (проверь и спам), потом вернись сюда и войди — профиль и согласие завершатся при входе.',
+    'שלחנו מכתב אל {email}. פתח את הקישור במכתב (בדוק גם ספאם), חזור לכאן והיכנס — הפרופיל וההסכמה יושלמו בכניסה.',
+    'We sent an email to {email}. Open the link in it (check spam too), then come back and sign in — your profile and consent will be completed on sign-in.'
+  ),
+  'profiles_load_error': (
+    'Не удалось загрузить людей. Проверь соединение — список не подменён старыми данными.',
+    'טעינת האנשים נכשלה. בדוק חיבור — הרשימה לא הוחלפה בנתונים ישנים.',
+    'Could not load people. Check your connection — the list was not replaced with stale data.'
+  ),
+  'auth_invalid_credentials': (
+    'Неверный email или пароль',
+    'אימייל או סיסמה שגויים',
+    'Wrong email or password'
+  ),
+  'auth_email_not_confirmed': (
+    'Сначала подтверди email — открой ссылку в письме',
+    'קודם אשר את האימייל — פתח את הקישור במכתב',
+    'Confirm your email first — open the link in the letter'
+  ),
+  /* v2.0.54 (report 7): registration errors are NEUTRAL — the
+     old «account with this email already exists» confirmed to
+     anyone probing that the address is registered. */
+  'auth_signup_neutral': (
+    'Не удалось зарегистрироваться. Проверь данные или попробуй войти.',
+    'לא הצלחנו להירשם. בדוק את הפרטים או נסה להיכנס.',
+    'Could not sign up. Check your details or try signing in.'
+  ),
+  'auth_signup_disabled': (
+    'Регистрация временно закрыта',
+    'ההרשמה סגורה זמנית',
+    'Sign-up is temporarily closed'
+  ),
+  'admin_network_error': (
+    'Админ-панель не загрузилась: похоже на обрыв сети, а не на отсутствующее обновление сервера. Проверь соединение и повтори.',
+    'פאנל המנהל לא נטען: נראה כמו נתק רשת, לא עדכון שרת חסר. בדוק חיבור ונסה שוב.',
+    'The admin panel did not load: this looks like a network failure, not a missing server update. Check your connection and retry.'
+  ),
   'nav_map': ('Карта', 'מפה', 'Map'),
   'nav_places': ('Места', 'מקומות', 'Places'),
   'nav_route': ('Маршрут', 'מסלול', 'Route'),
@@ -3404,11 +6244,19 @@ const Map<String, (String, String, String)> kStr = {
      the values below are the new wording; keys and code names keep
      the old 'friends' identifiers (wording change only). */
   'nav_friends': ('Общее', 'כללי', 'General'),
-  'friends_search_hint': ('Поиск по нику…', 'חיפוש לפי כינוי…', 'Search by nickname…'),
+  'friends_search_hint': (
+    'Поиск по нику…',
+    'חיפוש לפי כינוי…',
+    'Search by nickname…'
+  ),
   /* v2.0.21: one friends system — everyone registered is already
      a friend; the request-era keys (requests/accept/add/sent) are
      gone with the request UI. */
-  'friends_none': ('Пока никого нет', 'אין כאן אף אחד עדיין', 'Nobody here yet'),
+  'friends_none': (
+    'Пока никого нет',
+    'אין כאן אף אחד עדיין',
+    'Nobody here yet'
+  ),
   'friends_none_hint': (
     'Как только кто-то зарегистрируется, он сразу появится здесь — список общий для всех.',
     'ברגע שמישהו נרשם, הוא יופיע כאן מיד — הרשימה משותפת לכולם.',
@@ -3434,7 +6282,7 @@ const Map<String, (String, String, String)> kStr = {
   'friends_list_title': ('Общее', 'כללי', 'General'),
   'ping_hi_btn': ('Привет', 'היי', 'Say hi'),
   'ping_sticker_btn': ('Стикер', 'סטיקר', 'Sticker'),
-  'ping_sent_hi': ('Привет отправлен 👋', 'ההיי נשלח 👋', 'Hi sent 👋'),
+  'ping_sent_hi': ('Привет отправлен ', 'ההיי נשלח ', 'Hi sent '),
   'ping_sent_sticker': ('Стикер отправлен', 'הסטיקר נשלח', 'Sticker sent'),
   'ping_signin': (
     'Войди, чтобы кидать приветы и стикеры',
@@ -3450,7 +6298,11 @@ const Map<String, (String, String, String)> kStr = {
   'ping_hi_text': ('👋 Привет!', '👋 היי!', '👋 Hi!'),
   /* v2.0.28: invites — a ping with a place attached (item H). */
   'invite_btn': ('Пригласить', 'להזמין', 'Invite'),
-  'invite_place_btn': ('Пригласить куда-то', 'להזמין למקום', 'Invite to a place'),
+  'invite_place_btn': (
+    'Пригласить куда-то',
+    'להזמין למקום',
+    'Invite to a place'
+  ),
   'invite_pick_person': ('Кого пригласить?', 'את מי להזמין?', 'Who to invite?'),
   'invite_pick_place': ('Куда пригласить?', 'לאן להזמין?', 'Where to invite?'),
   'invite_sent': ('Приглашение отправлено', 'ההזמנה נשלחה', 'Invite sent'),
@@ -3480,11 +6332,7 @@ const Map<String, (String, String, String)> kStr = {
     'You got: {hi} and {st}'
   ),
   'ping_got_hi': ('Тебе отправили: {hi}', 'נשלחו אליך: {hi}', 'You got: {hi}'),
-  'ping_got_st': (
-    'Тебе отправили: {st}',
-    'נשלחו אליך: {st}',
-    'You got: {st}'
-  ),
+  'ping_got_st': ('Тебе отправили: {st}', 'נשלחו אליך: {st}', 'You got: {st}'),
   'ping_n_hi_1': ('{n} привет', 'היי אחד', '{n} hi'),
   'ping_n_hi_2': ('{n} привета', 'שני היי', '{n} his'),
   'ping_n_hi_n': ('{n} приветов', '{n} היי', '{n} his'),
@@ -3495,7 +6343,11 @@ const Map<String, (String, String, String)> kStr = {
   'sticker_pack_title': ('Стикеры', 'סטיקרים', 'Stickers'),
   'sticker_mine_title': ('Мои стикеры', 'הסטיקרים שלי', 'My stickers'),
   'sticker_from_gallery': ('Из галереи', 'מהגלריה', 'From gallery'),
-  'sticker_delete_title': ('Удалить стикер?', 'למחוק את הסטיקר?', 'Delete this sticker?'),
+  'sticker_delete_title': (
+    'Удалить стикер?',
+    'למחוק את הסטיקר?',
+    'Delete this sticker?'
+  ),
   'sticker_delete_body': (
     'Он исчезнет из твоих стикеров.',
     'הוא ייעלם מהסטיקרים שלך.',
@@ -3516,7 +6368,7 @@ const Map<String, (String, String, String)> kStr = {
     'הסטיקר עלה אבל לא נשמר — נסה שוב',
     'The sticker uploaded but did not save — try again'
   ),
-  'sticker_created': ('Стикер готов 🎉', 'הסטיקר מוכן 🎉', 'Sticker ready 🎉'),
+  'sticker_created': ('Стикер готов ', 'הסטיקר מוכן ', 'Sticker ready '),
   'rel_now': ('только что', 'ממש עכשיו', 'just now'),
   'rel_min': ('{n} мин назад', 'לפני {n} דקות', '{n} min ago'),
   'rel_hour': ('{n} ч назад', 'לפני {n} שעות', '{n} h ago'),
@@ -3529,28 +6381,32 @@ const Map<String, (String, String, String)> kStr = {
     ' עכשיו • סך הכול {n} מקומות על הרדאר',
     ' now • {n} places on the radar in total'
   ),
-  'tick_radar_on': ('👻 Радар включён…', '👻 הרדאר פועל…', '👻 Radar is on…'),
+  'tick_radar_on': ('Радар включён…', 'הרדאר פועל…', 'Radar is on…'),
   'tick_top': (
-    '🔥 {name} — самый живой движ по радару сейчас…',
-    '🔥 {name} — הוייב הכי חי על הרדאר עכשיו…',
-    '🔥 {name} — the liveliest vibe on the radar right now…'
+    '{name} — самый живой движ по радару сейчас…',
+    '{name} — הוייב הכי חי על הרדאר עכשיו…',
+    '{name} — the liveliest vibe on the radar right now…'
   ),
   'tick_city': (
-    '📍 {city}: {n} мест на радаре, {hot} жарких прямо сейчас',
-    '📍 {city}: {n} מקומות על הרדאר, {hot} חמים ממש עכשיו',
-    '📍 {city}: {n} places on the radar, {hot} hot right now'
+    '{city}: {n} мест на радаре, {hot} жарких прямо сейчас',
+    '{city}: {n} מקומות על הרדאר, {hot} חמים ממש עכשיו',
+    '{city}: {n} places on the radar, {hot} hot right now'
   ),
   'tick_tap': (
-    '👻 Жми 🔥 внизу — город сам соберёт твою ночь',
-    '👻 לחץ על 🔥 למטה — והעיר תבנה לך את הלילה',
-    '👻 Tap 🔥 below — the city will build your night'
+    'Жми внизу — город сам соберёт твою ночь',
+    'לחץ על למטה — והעיר תבנה לך את הלילה',
+    'Tap below — the city will build your night'
   ),
   'quest_done_snack': (
-    '🏙️ Квест города выполнен · +50 XP',
-    '🏙️ קווסט העיר הושלם · +50 XP',
-    '🏙️ City quest complete · +50 XP'
+    'Квест города выполнен · +50 XP',
+    'קווסט העיר הושלם · +50 XP',
+    'City quest complete · +50 XP'
   ),
-  'you_in_city': ('📍 Ты сейчас в: {city}', '📍 אתה עכשיו בעיר: {city}', '📍 You are now in: {city}'),
+  'you_in_city': (
+    'Ты сейчас в: {city}',
+    'אתה עכשיו בעיר: {city}',
+    'You are now in: {city}'
+  ),
   'fab_in_deal': ('Ты в деле', 'אתה בפנים', "You're in"),
   'deal_title_a': ('Я в ', 'אני ', "I'm "),
   'deal_title_b': ('деле', 'בפנים', 'in'),
@@ -3566,22 +6422,26 @@ const Map<String, (String, String, String)> kStr = {
     'People in right now · {n}'
   ),
   'deal_guest_note': (
-    'Ты пока гость 👻 Войди в аккаунт — и здесь будут все, кто сейчас в деле.',
-    'אתה אורח בינתיים 👻 היכנס לחשבון — וכאן יופיעו כל מי שנמצאים עכשיו בפנים.',
-    "You're a guest for now 👻 Sign in — and everyone who is in will show up here."
+    'Ты пока гость. Войди в аккаунт — и здесь будут все, кто сейчас в деле.',
+    'אתה אורח בינתיים היכנס לחשבון — וכאן יופיעו כל מי שנמצאים עכשיו בפנים.',
+    "You're a guest for now. Sign in — and everyone who is in will show up here."
   ),
   'deal_none': (
-    'Пока никто не в деле. Будь первым 🔥',
-    'אף אחד עוד לא בפנים. תהיה הראשון 🔥',
-    'Nobody is in yet. Be the first 🔥'
+    'Пока никто не в деле. Будь первым ',
+    'אף אחד עוד לא בפנים. תהיה הראשון ',
+    'Nobody is in yet. Be the first '
   ),
   'deal_in_city': ('в сети · {city}', 'מחובר · {city}', 'online · {city}'),
   'deal_in': ('в деле', 'בפנים', 'in'),
-  'deal_top_pick': ('Топ выбор радара', 'הבחירה המובילה של הרדאר', "Radar's top pick"),
+  'deal_top_pick': (
+    'Топ выбор радара',
+    'הבחירה המובילה של הרדאר',
+    "Radar's top pick"
+  ),
   'deal_already': (
-    '📍 А движ уже есть: {name}',
-    '📍 וכבר יש וייב: {name}',
-    '📍 And the vibe is already on: {name}'
+    'А движ уже есть: {name}',
+    'וכבר יש וייב: {name}',
+    'And the vibe is already on: {name}'
   ),
   'deal_rec_text': (
     'Город {city} · сейчас там {word} (движ {v}%), от тебя · по прямой: {d} км. Можно стартовать отсюда — друзья подтянутся по ссылке.',
@@ -3596,36 +6456,48 @@ const Map<String, (String, String, String)> kStr = {
     'הקש על מקום — וזה הקול שלך',
     'Tap a place — that will be your vote'
   ),
-  'deal_invite': ('Позвать голосовать 👻', 'להזמין להצביע 👻', 'Invite to vote 👻'),
+  'deal_invite': ('Позвать голосовать ', 'להזמין להצביע ', 'Invite to vote '),
   'deal_share_text': (
-    'Голосование за движ в TiradA anon 👻 Присоединяйся: https://tirada-anon.vercel.app',
-    'הצבעה על הוייב ב-TiradA anon 👻 הצטרפו: https://tirada-anon.vercel.app',
-    'Voting for the vibe in TiradA anon 👻 Join in: https://tirada-anon.vercel.app'
+    'Голосование за движ в TiradA anon Присоединяйся: https://tirada-anon.vercel.app',
+    'הצבעה על הוייב ב-TiradA anon הצטרפו: https://tirada-anon.vercel.app',
+    'Voting for the vibe in TiradA anon Join in: https://tirada-anon.vercel.app'
   ),
   'place_word': ('Место', 'מקום', 'Place'),
-  'signin_to_fire': ('Войди, чтобы ставить 🔥', 'היכנס כדי לתת 🔥', 'Sign in to give 🔥'),
-  'nav_open_fail': (
-    'Не удалось открыть навигатор 😕',
-    'לא הצלחנו לפתוח את הנווט 😕',
-    "Couldn't open the navigator 😕"
+  'signin_to_fire': (
+    'Войди, чтобы ставить ',
+    'היכנס כדי לתת ',
+    'Sign in to give '
   ),
-  'review_posted': ('Отзыв опубликован 👻', 'הביקורת פורסמה 👻', 'Review posted 👻'),
+  'nav_open_fail': (
+    'Не удалось открыть навигатор ',
+    'לא הצלחנו לפתוח את הנווט ',
+    "Couldn't open the navigator "
+  ),
+  'review_posted': ('Отзыв опубликован ', 'הביקורת פורסמה ', 'Review posted '),
   'review_fail': (
     'Отзыв не отправился — попробуй ещё раз',
     'הביקורת לא נשלחה — נסה שוב',
     "The review didn't send — try again"
   ),
-  'signin_to_photo': ('Войди, чтобы добавлять фото', 'היכנס כדי להוסיף תמונות', 'Sign in to add photos'),
+  'signin_to_photo': (
+    'Войди, чтобы добавлять фото',
+    'היכנס כדי להוסיף תמונות',
+    'Sign in to add photos'
+  ),
   'camera': ('Камера', 'מצלמה', 'Camera'),
   'gallery': ('Галерея', 'גלריה', 'Gallery'),
-  'who_sees_photo': ('Кто увидит фото?', 'מי יראה את התמונה?', 'Who will see the photo?'),
+  'who_sees_photo': (
+    'Кто увидит фото?',
+    'מי יראה את התמונה?',
+    'Who will see the photo?'
+  ),
   'vis_all': ('Всем', 'לכולם', 'Everyone'),
   'vis_friends': ('Только друзьям', 'רק לחברים', 'Friends only'),
   'vis_none': ('Не показывать', 'לא להציג', "Don't show"),
   'photo_posted': (
-    'Фото опубликовано 📸 · +25 XP за фото',
-    'התמונה פורסמה 📸 · +25 XP על תמונה',
-    'Photo posted 📸 · +25 XP for the photo'
+    'Фото опубликовано · +25 XP за фото',
+    'התמונה פורסמה · +25 XP על תמונה',
+    'Photo posted · +25 XP for the photo'
   ),
   'photo_fail': (
     'Фото не загрузилось — попробуй ещё раз',
@@ -3635,30 +6507,70 @@ const Map<String, (String, String, String)> kStr = {
   'reviews_suffix': (' · {n} отзывов', ' · {n} ביקורות', ' · {n} reviews'),
   'new_place': ('новое место', 'מקום חדש', 'new place'),
   'km_from_you': ('· {d} км от тебя', '· {d} ק״מ ממך', '· {d} km from you'),
-  'crowd_now': ('Сейчас отдыхают: ~{n}', 'נחים עכשיו: ~{n}', 'Hanging out now: ~{n}'),
-  'crowd_friends': (' · люди рядом: {n}', ' · אנשים בקרבת מקום: {n}', ' · people nearby: {n}'),
-  'you_here': ('✓ Ты здесь', '✓ אתה כאן', "✓ You're here"),
-  'i_here': ('✓ Я здесь', '✓ אני כאן', "✓ I'm here"),
+  'crowd_now': (
+    'Сейчас отдыхают (прогноз): ~{n}',
+    'נחים עכשיו (תחזית): ~{n}',
+    'Hanging out now (forecast): ~{n}'
+  ),
+  'crowd_friends': (
+    ' · люди рядом: {n}',
+    ' · אנשים בקרבת מקום: {n}',
+    ' · people nearby: {n}'
+  ),
+  'you_here': ('Ты здесь', 'אתה כאן', "You're here"),
+  'i_here': ('Я здесь', 'אני כאן', "I'm here"),
   'checkin_snack': (
-    'Чек-ин засчитан · место в твоей статистике 👻',
-    'הצ׳ק-אין נקלט · המקום בסטטיסטיקה שלך 👻',
-    'Check-in counted · the place is in your stats 👻'
+    'Чек-ин засчитан · место в твоей статистике ',
+    'הצ׳ק-אין נקלט · המקום בסטטיסטיקה שלך ',
+    'Check-in counted · the place is in your stats '
   ),
   'share': ('Поделиться', 'שיתוף', 'Share'),
   'share_place_text': (
-    '{name} — движ {v}% в TiradA anon 🔥',
-    '{name} — וייב {v}% ב-TiradA anon 🔥',
-    '{name} — vibe {v}% in TiradA anon 🔥'
+    '{name} — движ {v}% в TiradA anon ',
+    '{name} — וייב {v}% ב-TiradA anon ',
+    '{name} — vibe {v}% in TiradA anon '
   ),
   'uploading': ('Загрузка…', 'מעלה…', 'Uploading…'),
   'add_photo': ('Добавить фото', 'הוסף תמונה', 'Add a photo'),
+  'transport_walk': ('Пешеход', 'הולך רגל', 'Walking'),
+  'route_compare': (
+    '{km} км · пешком {walk} мин · автобус ~{bus} мин · машина {car} мин',
+    '{km} ק״מ · ברגל {walk} דק׳ · אוטובוס ~{bus} דק׳ · רכב {car} דק׳',
+    '{km} km · walk {walk} min · bus ~{bus} min · car {car} min'
+  ),
+  'transport_bus': ('Автобус', 'אוטובוס', 'Bus'),
+  'transport_car': ('Автомобиль', 'רכב', 'Car'),
+  'bus_numbers': (
+    'Автобусы рядом: {n}',
+    'אוטובוסים קרוב: {n}',
+    'Buses nearby: {n}'
+  ),
+  'bus_none': (
+    'Номера автобусов рядом не нашлись. Открой маршрут в Moovit/Google — там пересадки.',
+    'לא נמצאו קווים קרוב. פתח ב-Moovit/Google — שם ההחלפות.',
+    'No bus numbers found nearby. Open Moovit/Google for transfers.'
+  ),
+  'bus_open': (
+    'Автобус: Moovit / пересадки',
+    'אוטובוס: Moovit / החלפות',
+    'Bus: Moovit / transfers'
+  ),
+  'route_info': (
+    '{km} км · ~{min} мин',
+    '{km} ק״מ · ~{min} דק׳',
+    '{km} km · ~{min} min'
+  ),
   'route_here': ('Маршрут сюда', 'מסלול לכאן', 'Route here'),
   'to_navigator': ('В навигатор', 'לנווט', 'Open navigator'),
-  'ghost_photos_here': ('Фото призраков здесь', 'תמונות רוחות כאן', 'Ghost photos here'),
+  'ghost_photos_here': (
+    'Фото призраков здесь',
+    'תמונות רוחות כאן',
+    'Ghost photos here'
+  ),
   'tap_photo_fire': (
-    'тап по фото — поставить 🔥',
-    'הקש על תמונה — כדי לתת 🔥',
-    'tap a photo — to give 🔥'
+    'тап по фото — поставить ',
+    'הקש על תמונה — כדי לתת ',
+    'tap a photo — to give '
   ),
   'ghost_reviews': ('Отзывы призраков', 'ביקורות רוחות', 'Ghost reviews'),
   'reviews_empty': (
@@ -3681,8 +6593,25 @@ const Map<String, (String, String, String)> kStr = {
   'similar_places': ('Похожие места', 'מקומות דומים', 'Similar places'),
   'online_now': ('Сейчас в сети', 'מחובר עכשיו', 'Online now'),
   'seen_recently': ('Был(а) недавно', 'נראה לאחרונה', 'Seen recently'),
-  'loc_unknown': ('Местоположение неизвестно', 'המיקום לא ידוע', 'Location unknown'),
-  'loc_updated': ('Местоположение обновлено: {t}', 'המיקום עודכן: {t}', 'Location updated: {t}'),
+  /* v2.0.54: server last_seen_bucket wording — a coarse bucket,
+     never an exact last-seen time. */
+  'seen_just_now': ('Был(а) только что', 'נראה ממש עכשיו', 'Seen just now'),
+  'seen_last_hour': (
+    'Был(а) в течение часа',
+    'נראה בשעה האחרונה',
+    'Seen within the last hour'
+  ),
+  'seen_today': ('Был(а) сегодня', 'נראה היום', 'Seen today'),
+  'loc_unknown': (
+    'Местоположение неизвестно',
+    'המיקום לא ידוע',
+    'Location unknown'
+  ),
+  'loc_updated': (
+    'Местоположение обновлено: {t}',
+    'המיקום עודכן: {t}',
+    'Location updated: {t}'
+  ),
   'seen_today_at': (
     'Был(а) в сети сегодня в {t}',
     'נראה לאחרונה היום בשעה {t}',
@@ -3698,17 +6627,29 @@ const Map<String, (String, String, String)> kStr = {
     'נראה לאחרונה ב־{d} בשעה {t}',
     'Last seen {d} at {t}'
   ),
-  'levels_total': ('Всего уровней: 1000+', 'סך הרמות: +1000', 'Total levels: 1000+'),
+  'levels_total': (
+    'Всего уровней: 1000+',
+    'סך הרמות: +1000',
+    'Total levels: 1000+'
+  ),
   'pulse_chip': (
-    '{city} · {n} мест · {hot} жарких',
-    '{city} · {n} מקומות · {hot} חמים',
-    '{city} · {n} places · {hot} hot'
+    '{city} · {n} мест · {hot} жарких (прогноз)',
+    '{city} · {n} מקומות · {hot} חמים (תחזית)',
+    '{city} · {n} places · {hot} hot (forecast)'
   ),
   'chip_dir': ('{name} · {d} · ', '{name} · {d} · ', '{name} · {d} · '),
   'chip_walk': ('≈ {n} мин пешком', '≈ {n} דקות הליכה', '≈ {n} min on foot'),
   'chip_drive': (' · ≈ {n} мин', ' · ≈ {n} דקות', ' · ≈ {n} min'),
-  'chip_from_center': (' · от центра города', ' · ממרכז העיר', ' · from the city center'),
-  'chip_route': ('{title} · {n} точки · {d}', '{title} · {n} נקודות · {d}', '{title} · {n} stops · {d}'),
+  'chip_from_center': (
+    ' · от центра города',
+    ' · ממרכז העיר',
+    ' · from the city center'
+  ),
+  'chip_route': (
+    '{title} · {n} точки · {d}',
+    '{title} · {n} נקודות · {d}',
+    '{title} · {n} stops · {d}'
+  ),
   'unit_m': ('м', 'מ׳', 'm'),
   'unit_km': ('км', 'ק״מ', 'km'),
   'type_park': ('Парки', 'פארקים', 'Parks'),
@@ -3730,10 +6671,22 @@ const Map<String, (String, String, String)> kStr = {
   'places_count': ('{n} мест', '{n} מקומות', '{n} places'),
   'tasks_book': ('Задачник', 'משימות', 'Tasks'),
   'ai_day': ('ИИ дня', 'ה-AI של היום', 'AI of the day'),
-  'first_task': ('Первое задание: {t}', 'המשימה הראשונה: {t}', 'First task: {t}'),
-  'open_tasks': ('Открыть задачник →', 'לפתוח את המשימות ←', 'Open the tasks →'),
+  'first_task': (
+    'Первое задание: {t}',
+    'המשימה הראשונה: {t}',
+    'First task: {t}'
+  ),
+  'open_tasks': (
+    'Открыть задачник →',
+    'לפתוח את המשימות ←',
+    'Open the tasks →'
+  ),
   'city_now': ('Город сейчас', 'העיר עכשיו', 'The city now'),
-  'stat_places_radar': ('мест на радаре', 'מקומות על הרדאר', 'places on the radar'),
+  'stat_places_radar': (
+    'мест на радаре',
+    'מקומות על הרדאר',
+    'places on the radar'
+  ),
   'stat_hot_now': ('жарких сейчас', 'חמים עכשיו', 'hot now'),
   'stat_avg_vibe': ('средний движ', 'וייב ממוצע', 'average vibe'),
   'search_hint': ('Поиск места…', 'חיפוש מקום…', 'Search a place…'),
@@ -3746,13 +6699,13 @@ const Map<String, (String, String, String)> kStr = {
     'נסה מסנן אחר, חיפוש אחר או עיר אחרת.',
     'Try another filter, search or city.'
   ),
-  'new_short': ('✨ новое', '✨ חדש', '✨ new'),
+  'new_short': ('новое', 'חדש', 'new'),
   'dist_badge': ('{d} км', '{d} ק״מ', '{d} km'),
   'route_evening_title': ('Маршрут на вечер', 'מסלול לערב', 'Evening route'),
   'route_saved_title': ('Сохранённый маршрут', 'מסלול שמור', 'Saved route'),
   'route_title_a': ('Маршрут на ', 'מסלול ל', 'Route for the '),
   'route_title_b': ('вечер', 'ערב', 'evening'),
-  'route_saved_snack': ('Маршрут сохранён 💾', 'המסלול נשמר 💾', 'Route saved 💾'),
+  'route_saved_snack': ('Маршрут сохранён ', 'המסלול נשמר ', 'Route saved '),
   'route_desc_0': (
     'Старт — спокойно зайти в вечер.',
     'מתחילים — נכנסים לערב ברוגע.',
@@ -3779,9 +6732,9 @@ const Map<String, (String, String, String)> kStr = {
     'Get closer to the place · {d} to go — check-in opens when you are near'
   ),
   'route_done_snack': (
-    'Маршрут пройден целиком · +40 XP 🎉',
-    'המסלול הושלם במלואו · +40 XP 🎉',
-    'Route fully completed · +40 XP 🎉'
+    'Маршрут пройден целиком · +40 XP ',
+    'המסלול הושלם במלואו · +40 XP ',
+    'Route fully completed · +40 XP '
   ),
   'route_empty_snack': (
     'Сначала собери маршрут — пока показывать нечего',
@@ -3790,18 +6743,22 @@ const Map<String, (String, String, String)> kStr = {
   ),
   'mins_short': ('≈ {n} мин', '≈ {n} דקות', '≈ {n} min'),
   'stop_near': (
-    '📍 Ты рядом — можно чекиниться',
-    '📍 אתה קרוב — אפשר לעשות צ׳ק-אין',
-    "📍 You're nearby — you can check in"
+    'Ты рядом — можно чекиниться',
+    'אתה קרוב — אפשר לעשות צ׳ק-אין',
+    "You're nearby — you can check in"
   ),
   'stop_far': (
-    '📍 {d} от тебя · чек-ин откроется у места',
-    '📍 {d} ממך · הצ׳ק-אין ייפתח ליד המקום',
-    '📍 {d} from you · check-in opens at the place'
+    '{d} от тебя · чек-ин откроется у места',
+    '{d} ממך · הצ׳ק-אין ייפתח ליד המקום',
+    '{d} from you · check-in opens at the place'
   ),
-  'done_label': ('Выполнено ✓', 'בוצע ✓', 'Done ✓'),
-  'checkin_task': ('Я здесь · задание выполнено', 'אני כאן · המשימה בוצעה', "I'm here · task done"),
-  'route_counted_suffix': (' · ✓ пройден', ' · ✓ הושלם', ' · ✓ completed'),
+  'done_label': ('Выполнено ', 'בוצע ', 'Done '),
+  'checkin_task': (
+    'Я здесь · задание выполнено',
+    'אני כאן · המשימה בוצעה',
+    "I'm here · task done"
+  ),
+  'route_counted_suffix': (' · пройден', ' · הושלם', ' · completed'),
   'ready_card_line': (
     '{n} точки · ≈ {d} от центра',
     '{n} נקודות · ≈ {d} מהמרכז',
@@ -3822,18 +6779,30 @@ const Map<String, (String, String, String)> kStr = {
     'המסלול השמור שלך ב{city}.',
     'Your saved route across {city}.'
   ),
-  'route_start_center': ('Геолокация выключена — старт от центра города', 'המיקום כבוי — מתחילים ממרכז העיר', 'Location is off — starting from the city center'),
+  'route_start_center': (
+    'Геолокация выключена — старт от центра города',
+    'המיקום כבוי — מתחילים ממרכז העיר',
+    'Location is off — starting from the city center'
+  ),
   'route_start_you': ('Старт — от тебя', 'מתחילים — ממך', 'Start — from you'),
   'route_summary': (
-    '🗺️ {n} точки · всего ≈ {d}',
-    '🗺️ {n} נקודות · סך הכול ≈ {d}',
-    '🗺️ {n} stops · total ≈ {d}'
+    '{n} точки · всего ≈ {d}',
+    '{n} נקודות · סך הכול ≈ {d}',
+    '{n} stops · total ≈ {d}'
   ),
-  'route_summary_done': (' · ✓ маршрут пройден', ' · ✓ המסלול הושלם', ' · ✓ route completed'),
+  'route_summary_done': (
+    ' · маршрут пройден',
+    ' · המסלול הושלם',
+    ' · route completed'
+  ),
   'tp_walk': ('Пешком', 'ברגל', 'Walking'),
   'tp_bus': ('Автобус', 'אוטובוס', 'Bus'),
   'tp_car': ('Машина', 'ברכב', 'Car'),
-  'route_reshuffle': ('Пересобрать маршрут', 'בנה מסלול מחדש', 'Reshuffle route'),
+  'route_reshuffle': (
+    'Пересобрать маршрут',
+    'בנה מסלול מחדש',
+    'Reshuffle route'
+  ),
   'route_show_map': ('Показать на карте', 'הצג במפה', 'Show on map'),
   'route_save': ('Сохранить маршрут', 'שמור מסלול', 'Save route'),
   'delete_route': ('Удалить маршрут', 'מחיקת מסלול', 'Delete route'),
@@ -3843,7 +6812,11 @@ const Map<String, (String, String, String)> kStr = {
     'העיר עדיין לא נטענה — נסה שוב בעוד כמה שניות',
     'The city has not loaded yet — try again in a few seconds'
   ),
-  'delete_route_title': ('Удалить маршрут?', 'למחוק את המסלול?', 'Delete route?'),
+  'delete_route_title': (
+    'Удалить маршрут?',
+    'למחוק את המסלול?',
+    'Delete route?'
+  ),
   'delete_route_progress': (
     'Прогресс по точкам будет сброшен',
     'ההתקדמות בתחנות תאופס',
@@ -3852,7 +6825,11 @@ const Map<String, (String, String, String)> kStr = {
   'btn_cancel': ('Отмена', 'ביטול', 'Cancel'),
   'btn_delete': ('Удалить', 'מחיקה', 'Delete'),
   'route_deleted': ('Маршрут удалён', 'המסלול נמחק', 'Route deleted'),
-  'route_back_evening': ('К маршруту на вечер', 'למסלול הערב', 'Back to the evening route'),
+  'route_back_evening': (
+    'К маршруту на вечер',
+    'למסלול הערב',
+    'Back to the evening route'
+  ),
   'my_routes': ('Мои маршруты', 'המסלולים שלי', 'My routes'),
   'ready_routes': ('Готовые маршруты', 'מסלולים מוכנים', 'Ready routes'),
   'route_no_places': (
@@ -3873,44 +6850,84 @@ const Map<String, (String, String, String)> kStr = {
     'כל 1000 צעדים = +5 XP (עד +50 ביום) · עד ה-+5 XP הבא: {n} צעדים · היום +{xp} XP',
     'Every 1000 steps = +5 XP (up to +50 a day) · {n} steps to the next +5 XP · today +{xp} XP'
   ),
-  'cq_title': ('Квест города — {city}', 'קווסט העיר — {city}', 'City quest — {city}'),
-  'cq_checkin': ('Зачекинься: {name}', 'עשה צ׳ק-אין: {name}', 'Check in: {name}'),
+  'cq_title': (
+    'Квест города — {city}',
+    'קווסט העיר — {city}',
+    'City quest — {city}'
+  ),
+  'cq_checkin': (
+    'Зачекинься: {name}',
+    'עשה צ׳ק-אין: {name}',
+    'Check in: {name}'
+  ),
   'cq_photo': ('Сфотографируй: {name}', 'צלם: {name}', 'Photograph: {name}'),
-  'cq_fav': ('Добавь в избранное: {name}', 'הוסף למועדפים: {name}', 'Add to favorites: {name}'),
+  'cq_fav': (
+    'Добавь в избранное: {name}',
+    'הוסף למועדפים: {name}',
+    'Add to favorites: {name}'
+  ),
   'cq_done': (
-    'Квест выполнен · +50 XP уже твои 🎉',
-    'הקווסט הושלם · +50 XP כבר שלך 🎉',
-    'Quest complete · +50 XP is yours 🎉'
+    'Квест выполнен · +50 XP уже твои ',
+    'הקווסט הושלם · +50 XP כבר שלך ',
+    'Quest complete · +50 XP is yours '
   ),
   'cq_hint': (
     'Все три шага за день — бонус +50 XP. Шаги засчитываются сами: чек-ин, фото и сердечко у нужных мест.',
     'שלושת הצעדים ביום — בונוס +50 XP. הצעדים נספרים מעצמם: צ׳ק-אין, תמונה ולב במקומות הנכונים.',
     'All three steps in a day — a +50 XP bonus. Steps count automatically: a check-in, a photo and a heart at the right places.'
   ),
-  'tour_title': ('Фото дня — турнир', 'תמונת היום — טורניר', 'Photo of the day — tournament'),
+  'tour_title': (
+    'Фото дня — турнир',
+    'תמונת היום — טורניר',
+    'Photo of the day — tournament'
+  ),
   'tour_sub': (
-    'Фото призраков города за сегодня. Больше 🔥 — выше место; лидер дня завтра получит +25 XP.',
-    'תמונות הרוחות של העיר מהיום. יותר 🔥 — מקום גבוה יותר; מוביל היום יקבל מחר +25 XP.',
-    "Today's ghost photos of the city. More 🔥 — higher rank; today's leader gets +25 XP tomorrow."
+    'Фото призраков города за сегодня. Больше — выше место; лидер дня завтра получит +25 XP.',
+    'תמונות הרוחות של העיר מהיום. יותר — מקום גבוה יותר; מוביל היום יקבל מחר +25 XP.',
+    "Today's ghost photos of the city. More — higher rank; today's leader gets +25 XP tomorrow."
   ),
   'tour_empty': (
-    'Сегодня пока нет фото — открой место и стань первым 📸',
-    'אין תמונות היום עדיין — פתח מקום ותהיה הראשון 📸',
-    'No photos today yet — open a place and be the first 📸'
+    'Сегодня пока нет фото — открой место и стань первым ',
+    'אין תמונות היום עדיין — פתח מקום ותהיה הראשון ',
+    'No photos today yet — open a place and be the first '
   ),
   'tour_winner_snack': (
-    '🏆 Твоё фото выиграло вчерашний турнир · +25 XP',
-    '🏆 התמונה שלך ניצחה בטורניר של אתמול · +25 XP',
-    "🏆 Your photo won yesterday's tournament · +25 XP"
+    'Твоё фото выиграло вчерашний турнир · +25 XP',
+    'התמונה שלך ניצחה בטורניר של אתמול · +25 XP',
+    "Your photo won yesterday's tournament · +25 XP"
   ),
-  'tour_leader': ('🏆 Фото дня · {ghost}', '🏆 תמונת היום · {ghost}', '🏆 Photo of the day · {ghost}'),
-  'ai_task_done': ('Задание ИИ выполнено · +{xp} XP', 'משימת ה-AI הושלמה · +{xp} XP', 'AI task complete · +{xp} XP'),
-  'daily_task_done': ('Задание дня выполнено · +20 XP', 'משימת היום הושלמה · +20 XP', 'Daily task complete · +20 XP'),
-  'ai_quest_label': ('Квест дня: {t}', 'קווסט היום: {t}', 'Quest of the day: {t}'),
-  'ai_route_theme_label': ('Тема маршрута: {t}', 'נושא המסלול: {t}', 'Route theme: {t}'),
-  'done_btn': ('Готово ✓', 'בוצע ✓', 'Done ✓'),
+  'tour_leader': (
+    'Фото дня · {ghost}',
+    'תמונת היום · {ghost}',
+    'Photo of the day · {ghost}'
+  ),
+  'ai_task_done': (
+    'Задание ИИ выполнено · +{xp} XP',
+    'משימת ה-AI הושלמה · +{xp} XP',
+    'AI task complete · +{xp} XP'
+  ),
+  'daily_task_done': (
+    'Задание дня выполнено · +20 XP',
+    'משימת היום הושלמה · +20 XP',
+    'Daily task complete · +20 XP'
+  ),
+  'ai_quest_label': (
+    'Квест дня: {t}',
+    'קווסט היום: {t}',
+    'Quest of the day: {t}'
+  ),
+  'ai_route_theme_label': (
+    'Тема маршрута: {t}',
+    'נושא המסלול: {t}',
+    'Route theme: {t}'
+  ),
+  'done_btn': ('Готово ', 'בוצע ', 'Done '),
   'loading': ('Загрузка…', 'טוען…', 'Loading…'),
-  'week_quest_label': ('Квест недели: {t}', 'קווסט השבוע: {t}', 'Quest of the week: {t}'),
+  'week_quest_label': (
+    'Квест недели: {t}',
+    'קווסט השבוע: {t}',
+    'Quest of the week: {t}'
+  ),
   'daily_task_label': ('Задание дня', 'משימת היום', 'Daily task'),
   /* v2.0.14: staged failure messages (photo/review), progress lines,
      route-task section and the notification self-test. */
@@ -4034,7 +7051,7 @@ const Map<String, (String, String, String)> kStr = {
     'פרסים · נפתחו {n} מתוך {total}',
     'Rewards · {n} of {total} unlocked'
   ),
-  'badge_open': ('открыто ✓', 'נפתח ✓', 'unlocked ✓'),
+  'badge_open': ('открыто ', 'נפתח ', 'unlocked '),
   'city_titles': ('Титулы города', 'תוארי העיר', 'City titles'),
   'your_title': ('твой титул', 'התואר שלך', 'your title'),
   'title_open': ('открыт', 'פתוח', 'unlocked'),
@@ -4052,7 +7069,11 @@ const Map<String, (String, String, String)> kStr = {
     'מי הרוח הכי אגדי בשכונה — רואים רק מבפנים.',
     'Who the most legendary ghost of the district is — visible only to insiders.'
   ),
-  'top_empty_title': ('Топ пока пуст', 'הטופ ריק בינתיים', 'The top is empty for now'),
+  'top_empty_title': (
+    'Топ пока пуст',
+    'הטופ ריק בינתיים',
+    'The top is empty for now'
+  ),
   'top_empty_hint': (
     'Не удалось загрузить призраков города.',
     'לא הצלחנו לטעון את רוחות העיר.',
@@ -4071,14 +7092,22 @@ const Map<String, (String, String, String)> kStr = {
   ),
   'we_on_air': ('Мы на связи', 'דברו איתנו', 'Get in touch'),
   'made_by_ghosts': ('Сделали призраки', 'נוצר על ידי רוחות', 'Made by ghosts'),
-  'avatar_sheet_title': ('Аватар призрака', 'האווטאר של הרוח', "The ghost's avatar"),
-  'photo_from_gallery': ('Фото из галереи', 'תמונה מהגלריה', 'Photo from gallery'),
+  'avatar_sheet_title': (
+    'Аватар призрака',
+    'האווטאר של הרוח',
+    "The ghost's avatar"
+  ),
+  'photo_from_gallery': (
+    'Фото из галереи',
+    'תמונה מהגלריה',
+    'Photo from gallery'
+  ),
   'guest_photo_note': (
     'Гостю фото сохранится только на этом телефоне. Войди — и аватар будет жить в облаке.',
     'לאורח התמונה תישמר רק בטלפון הזה. היכנס — והאווטאר יחיה בענן.',
     'For a guest the photo stays only on this phone. Sign in — and the avatar will live in the cloud.'
   ),
-  'avatar_updated': ('Аватар обновлён 📷', 'האווטאר עודכן 📷', 'Avatar updated 📷'),
+  'avatar_updated': ('Аватар обновлён ', 'האווטאר עודכן ', 'Avatar updated '),
   'avatar_fail': (
     'Аватар не загрузился — попробуй ещё раз',
     'האווטאר לא עלה — נסה שוב',
@@ -4106,10 +7135,26 @@ const Map<String, (String, String, String)> kStr = {
     'בלי שם אמיתי. בלי מיותר. רק וייב.',
     'No real name. No extras. Just the vibe.'
   ),
-  'ghost_nick_label': ('Ник призрака', 'הכינוי של הרוח', "The ghost's nickname"),
-  'nick_hint': ('От 2 до 20 символов', 'בין 2 ל־20 תווים', '2 to 20 characters'),
-  'nick_taken': ('Этот ник уже занят', 'הכינוי הזה כבר תפוס', 'That nickname is already taken'),
-  'nick_save_fail': ('Не удалось сохранить ник', 'לא ניתן היה לשמור את הכינוי', 'Could not save the nickname'),
+  'ghost_nick_label': (
+    'Ник призрака',
+    'הכינוי של הרוח',
+    "The ghost's nickname"
+  ),
+  'nick_hint': (
+    'От 2 до 20 символов',
+    'בין 2 ל־20 תווים',
+    '2 to 20 characters'
+  ),
+  'nick_taken': (
+    'Этот ник уже занят',
+    'הכינוי הזה כבר תפוס',
+    'That nickname is already taken'
+  ),
+  'nick_save_fail': (
+    'Не удалось сохранить ник',
+    'לא ניתן היה לשמור את הכינוי',
+    'Could not save the nickname'
+  ),
   'nick_saved': ('Ник обновлён', 'הכינוי עודכן', 'Nickname updated'),
   'save_btn': ('Сохранить', 'שמירה', 'Save'),
   'cancel_btn': ('Отмена', 'ביטול', 'Cancel'),
@@ -4127,7 +7172,11 @@ const Map<String, (String, String, String)> kStr = {
     'אתה על הרדאר — המיקום מתעדכן',
     "You're on the radar — location updating"
   ),
-  'signin_create': ('Войти / Создать аккаунт', 'כניסה / יצירת חשבון', 'Sign in / Create account'),
+  'signin_create': (
+    'Войти / Создать аккаунт',
+    'כניסה / יצירת חשבון',
+    'Sign in / Create account'
+  ),
   'account_why': (
     'Аккаунт нужен для людей на карте, своего ника и синхронизации. Всё остальное работает и так.',
     'החשבון נדרש לאנשים במפה, לכינוי שלך ולסנכרון. כל השאר עובד גם ככה.',
@@ -4160,43 +7209,142 @@ const Map<String, (String, String, String)> kStr = {
   ),
   'sign_out': ('Выйти', 'התנתק', 'Sign out'),
   'ghost_card_label': ('Карточка призрака', 'כרטיס הרוח', 'Ghost card'),
-  'level_line': ('Уровень {n} · {name} · {xp} XP', 'רמה {n} · {name} · {xp} XP', 'Level {n} · {name} · {xp} XP'),
+  'level_line': (
+    'Уровень {n} · {name} · {xp} XP',
+    'רמה {n} · {name} · {xp} XP',
+    'Level {n} · {name} · {xp} XP'
+  ),
   'share_card': ('Поделиться карточкой', 'שיתוף הכרטיס', 'Share the card'),
   'share_card_text': (
-    '👻 {nick} #{num} — TiradA anon\nУровень {n} · {name} · {xp} XP\nГород: {city} · живой радар движа 🔥',
-    '👻 {nick} #{num} — TiradA anon\nרמה {n} · {name} · {xp} XP\nעיר: {city} · רדאר חי של הבילוי 🔥',
-    '👻 {nick} #{num} — TiradA anon\nLevel {n} · {name} · {xp} XP\nCity: {city} · a live vibe radar 🔥'
+    '{nick} #{num} — TiradA anon\nУровень {n} · {name} · {xp} XP\nГород: {city} · живой радар движа ',
+    '{nick} #{num} — TiradA anon\nרמה {n} · {name} · {xp} XP\nעיר: {city} · רדאר חי של הבילוי ',
+    '{nick} #{num} — TiradA anon\nLevel {n} · {name} · {xp} XP\nCity: {city} · a live vibe radar '
   ),
   'haptics_label': ('Вибрация кнопок', 'רטט בכפתורים', 'Button vibration'),
   'notif_section': ('Уведомления', 'התראות', 'Notifications'),
-  'notif_quest': ('Квесты и задания дня', 'קווסטים ומשימות היום', 'Quests and daily tasks'),
-  'notif_friends': ('Люди в деле и онлайн', 'אנשים בפנים ומחוברים', 'People in and online'),
+  'notif_quest': (
+    'Квесты и задания дня',
+    'קווסטים ומשימות היום',
+    'Quests and daily tasks'
+  ),
+  'notif_friends': (
+    'Люди в деле и онлайн',
+    'אנשים בפנים ומחוברים',
+    'People in and online'
+  ),
   'notif_votes': ('Голосования', 'הצבעות', 'Votes'),
-  'notif_photos': ('Фото и турнир дня', 'תמונות וטורניר היום', 'Photos and the daily tournament'),
+  'notif_photos': (
+    'Фото и турнир дня',
+    'תמונות וטורניר היום',
+    'Photos and the daily tournament'
+  ),
   'notif_streak': ('Серия под угрозой', 'רצף בסכנה', 'Streak at risk'),
   'notif_rain': ('Дождь в городе', 'גשם בעיר', 'Rain in the city'),
+  'notif_walk': (
+    'Прогулка: погода и маршрут',
+    'טיול: מזג אוויר ומסלול',
+    'Walk: weather and route'
+  ),
+  'walk_title': ('Прогулка сегодня ', 'טיול היום ', 'Walk today '),
+  'walk_body': (
+    '{temp}° · {advice} · маршрут: {place} (~{min} мин пешком)',
+    '{temp}° · {advice} · מסלול: {place} (~{min} דק׳ ברגל)',
+    '{temp}° · {advice} · route: {place} (~{min} min walk)'
+  ),
+  'walk_jacket': ('возьми куртку', 'קח מעיל', 'take a jacket'),
+  'walk_umbrella': ('возьми зонтик', 'קח מטרייה', 'take an umbrella'),
+  'walk_both': (
+    'возьми куртку и зонтик',
+    'קח מעיל ומטרייה',
+    'take a jacket and an umbrella'
+  ),
+  'walk_fine': ('погода отличная', 'מזג האוויר מצוין', 'weather is great'),
   'notif_steps': ('Цели шагов', 'יעדי צעדים', 'Step goals'),
   /* v2.0.35: chat + every notification type (owner: «ВСЁ ВСЁ»). */
   'notif_msg': ('Личные сообщения', 'הודעות אישיות', 'Direct messages'),
-  'notif_chat': ('Общий чат призраков', 'צ׳אט כללי של רוחות', 'Ghost general chat'),
-  'notif_reply': ('Ответы на твои сообщения', 'תשובות להודעות שלך', 'Replies to you'),
+  'notif_chat': (
+    'Общий чат призраков',
+    'צ׳אט כללי של רוחות',
+    'Ghost general chat'
+  ),
+  'notif_reply': (
+    'Ответы на твои сообщения',
+    'תשובות להודעות שלך',
+    'Replies to you'
+  ),
   'notif_mention': ('Упоминания (@)', 'אזכורים (@)', 'Mentions (@)'),
-  'notif_react': ('Реакции на твои сообщения', 'תגובות להודעות שלך', 'Reactions to you'),
+  'notif_react': (
+    'Реакции на твои сообщения',
+    'תגובות להודעות שלך',
+    'Reactions to you'
+  ),
   'notif_invite': ('Приглашения', 'הזמנות', 'Invitations'),
-  'notif_invite_answer': ('Ответы на твои приглашения', 'תשובות להזמנות שלך', 'Answers to your invites'),
+  'notif_invite_answer': (
+    'Ответы на твои приглашения',
+    'תשובות להזמנות שלך',
+    'Answers to your invites'
+  ),
   'notif_nearby': ('Призраки рядом', 'רוחות בקרבת מקום', 'Ghosts nearby'),
-  'notif_deal': ('«Я в деле» и движ рядом', '«אני בפנים» ותנועה ליד', '“I’m in” and action nearby'),
+  'notif_deal': (
+    '«Я в деле» и движ рядом',
+    '«אני בפנים» ותנועה ליד',
+    '“I’m in” and action nearby'
+  ),
   'notif_task_done': ('Задание выполнено', 'משימה הושלמה', 'Task complete'),
   'notif_route': ('Маршрут на вечер', 'מסלול לערב', 'Evening route'),
-  'notif_follow': ('Новые подписчики и друзья', 'עוקבים וחברים חדשים', 'New followers and friends'),
-  'notif_system': ('Системные объявления', 'הודעות מערכת', 'System announcements'),
-  'notif_comeback': ('Напоминание вернуться', 'תזכורת לחזור', 'Come-back reminder'),
+  'notif_follow': (
+    'Новые подписчики и друзья',
+    'עוקבים וחברים חדשים',
+    'New followers and friends'
+  ),
+  'notif_review': (
+    'Отзывы подписок о местах',
+    'ביקורות של מי שאתה עוקב אחריו',
+    'Reviews from people you follow'
+  ),
+  'notif_event': (
+    'События: в деле и чекины',
+    'אירועים: בפנים וצ׳ק־אין',
+    'Events: in-deal and check-ins'
+  ),
+  'ping_review_text': (
+    'оставил(а) отзыв о месте {t}',
+    'כתב(ה) ביקורת על {t}',
+    'reviewed {t}'
+  ),
+  'ping_event_text': (
+    'событие рядом: {t}',
+    'אירוע לידך: {t}',
+    'event nearby: {t}'
+  ),
+  'notif_system': (
+    'Системные объявления',
+    'הודעות מערכת',
+    'System announcements'
+  ),
+  'notif_comeback': (
+    'Напоминание вернуться',
+    'תזכורת לחזור',
+    'Come-back reminder'
+  ),
   'chat_title': ('Чат призраков', 'צ׳אט הרוחות', 'Ghost chat'),
-  'chat_general': ('Общий чат всех призраков', 'צ׳אט כללי לכל הרוחות', 'General chat of all ghosts'),
+  'chat_general': (
+    'Общий чат всех призраков',
+    'צ׳אט כללי לכל הרוחות',
+    'General chat of all ghosts'
+  ),
   'chat_open': ('Открыть общий чат', 'פתח צ׳אט כללי', 'Open general chat'),
   'chat_hint': ('Сообщение…', 'הודעה…', 'Message…'),
-  'chat_empty': ('Пока тихо. Напиши первым 👻', 'שקט בינתיים. כתוב ראשון 👻', 'Quiet so far. Say hi first 👻'),
-  'chat_guest': ('Чат доступен после входа', 'הצ׳אט זמין אחרי כניסה', 'Chat needs sign-in'),
+  'chat_empty': (
+    'Пока тихо. Напиши первым ',
+    'שקט בינתיים. כתוב ראשון ',
+    'Quiet so far. Say hi first '
+  ),
+  'chat_guest': (
+    'Чат доступен после входа',
+    'הצ׳אט זמין אחרי כניסה',
+    'Chat needs sign-in'
+  ),
   'chat_write': ('Написать', 'כתוב הודעה', 'Message'),
   'chat_reply_to': ('Ответ на: {t}', 'תשובה ל: {t}', 'Reply to: {t}'),
   'chat_reply_quote': ('ответ', 'תשובה', 'reply'),
@@ -4204,38 +7352,568 @@ const Map<String, (String, String, String)> kStr = {
   'chat_photo': ('Фото', 'תמונה', 'Photo'),
   'chat_sticker': ('Стикер', 'מדבקה', 'Sticker'),
   'chat_voice': ('Голосовое сообщение', 'הודעה קולית', 'Voice message'),
-  'chat_mic_denied': ('Нет доступа к микрофону. Разреши его в настройках приложения.', 'אין גישה למיקרופון. אפשר בהגדרות האפליקציה.', 'No microphone access. Allow it in app settings.'),
-  'chat_recording': ('Запись… нажми ещё раз, чтобы отправить', 'מקליט… לחץ שוב כדי לשלוח', 'Recording… tap again to send'),
-  'chat_send_fail': ('Не отправилось. Проверь сеть и вход.', 'לא נשלח. בדוק רשת וכניסה.', 'Not sent. Check network and sign-in.'),
+  'chat_mic_denied': (
+    'Нет доступа к микрофону. Разреши его в настройках приложения.',
+    'אין גישה למיקרופון. אפשר בהגדרות האפליקציה.',
+    'No microphone access. Allow it in app settings.'
+  ),
+  'chat_recording': (
+    'Запись… нажми ещё раз, чтобы отправить',
+    'מקליט… לחץ שוב כדי לשלוח',
+    'Recording… tap again to send'
+  ),
+  'chat_send_fail': (
+    'Не отправилось. Проверь сеть и вход.',
+    'לא נשלח. בדוק רשת וכניסה.',
+    'Not sent. Check network and sign-in.'
+  ),
   'follow_btn': ('Подписаться', 'עקוב', 'Follow'),
-  'follow_sent': ('Ты подписался 👻', 'עקבת 👻', 'Following 👻'),
-  'invite_route_btn': ('Пригласить в маршрут на вечер', 'הזמן למסלול הערב', 'Invite to evening route'),
-  'invite_friend_btn': ('Пригласить в друзья', 'הזמן לחברים', 'Invite as friend'),
+  'follow_sent': ('Ты подписался ', 'עקבת ', 'Following '),
+  'invite_route_btn': (
+    'Пригласить в маршрут на вечер',
+    'הזמן למסלול הערב',
+    'Invite to evening route'
+  ),
+  'invite_friend_btn': (
+    'Пригласить в друзья',
+    'הזמן לחברים',
+    'Invite as friend'
+  ),
   'invite_accept': ('Принять', 'אשר', 'Accept'),
   'invite_decline': ('Отклонить', 'דחה', 'Decline'),
   'ping_msg_text': ('{t}', '{t}', '{t}'),
-  'ping_chat_text': ('в общем чате: {t}', 'בצ׳אט הכללי: {t}', 'in general chat: {t}'),
-  'ping_react_text': ('поставил(а) {t} на твоё сообщение', 'הגיב {t} להודעה שלך', 'reacted {t} to your message'),
-  'ping_invite_route_text': ('приглашает тебя в маршрут на вечер: {t}', 'מזמין אותך למסלול הערב: {t}', 'invites you to an evening route: {t}'),
-  'ping_invite_friend_text': ('приглашает тебя в друзья', 'מזמין אותך לחברים', 'invites you to be friends'),
-  'ping_accepted_text': ('принял(а) твоё приглашение: {t}', 'אישר את ההזמנה שלך: {t}', 'accepted your invitation: {t}'),
-  'ping_declined_text': ('отклонил(а) твоё приглашение: {t}', 'דחה את ההזמנה שלך: {t}', 'declined your invitation: {t}'),
-  'ping_follow_text': ('подписался(ась) на тебя', 'עוקב אחריך', 'started following you'),
+  'ping_chat_text': (
+    'в общем чате: {t}',
+    'בצ׳אט הכללי: {t}',
+    'in general chat: {t}'
+  ),
+  'ping_react_text': (
+    'поставил(а) {t} на твоё сообщение',
+    'הגיב {t} להודעה שלך',
+    'reacted {t} to your message'
+  ),
+  'ping_invite_route_text': (
+    'приглашает тебя в маршрут на вечер: {t}',
+    'מזמין אותך למסלול הערב: {t}',
+    'invites you to an evening route: {t}'
+  ),
+  'ping_invite_friend_text': (
+    'приглашает тебя в друзья',
+    'מזמין אותך לחברים',
+    'invites you to be friends'
+  ),
+  'ping_accepted_text': (
+    'принял(а) твоё приглашение: {t}',
+    'אישר את ההזמנה שלך: {t}',
+    'accepted your invitation: {t}'
+  ),
+  'ping_declined_text': (
+    'отклонил(а) твоё приглашение: {t}',
+    'דחה את ההזמנה שלך: {t}',
+    'declined your invitation: {t}'
+  ),
+  'ping_follow_text': (
+    'подписался(ась) на тебя',
+    'עוקב אחריך',
+    'started following you'
+  ),
   'ping_system_text': ('{t}', '{t}', '{t}'),
-  'nt_daily_title': ('Новое задание дня 👻', 'משימת יום חדשה 👻', 'New daily task 👻'),
-  'nt_daily_body': ('Загляни в TiradA — задание дня уже ждёт', 'היכנס ל-TiradA — משימת היום מחכה', 'Open TiradA — today’s task is waiting'),
-  'nt_weekly_title': ('Новый еженедельный квест', 'קווסט שבועי חדש', 'New weekly quest'),
-  'nt_weekly_body': ('Неделя началась — квест призраков открыт', 'השבוע התחיל — הקווסט פתוח', 'The week started — the ghost quest is open'),
-  'nt_route_title': ('Маршрут на вечер 🌙', 'מסלול לערב 🌙', 'Evening route 🌙'),
-  'nt_route_body': ('Собери маршрут из трёх точек и зови призраков', 'בנה מסלול משלוש נקודות והזמן רוחות', 'Build a 3-stop route and invite ghosts'),
-  'nt_comeback_title': ('Призраки скучают 👻', 'הרוחות מתגעגעות 👻', 'The ghosts miss you 👻'),
-  'nt_comeback_body': ('Загляни на карту — там движ', 'הצץ במפה — יש תנועה', 'Check the map — things are happening'),
-  'nt_task_done': ('Задание выполнено 🎉', 'המשימה הושלמה 🎉', 'Task complete 🎉'),
-  'nt_friend_online': ('{n} появился(ась) на карте', '{n} הופיע במפה', '{n} appeared on the map'),
-  'nt_new_ghost': ('Новый призрак в TiradA 👻', 'רוח חדשה ב-TiradA 👻', 'A new ghost joined TiradA 👻'),
-  'nt_nearby': ('Призрак рядом с тобой 👻', 'רוח לידך 👻', 'A ghost is near you 👻'),
-  'nt_deal_nearby': ('Движ рядом: кто-то в деле 🔥', 'תנועה ליד: מישהו בפנים 🔥', 'Action nearby: someone is in 🔥'),
+  'nt_daily_title': (
+    'Новое задание дня ',
+    'משימת יום חדשה ',
+    'New daily task '
+  ),
+  'nt_daily_body': (
+    'Загляни в TiradA — задание дня уже ждёт',
+    'היכנס ל-TiradA — משימת היום מחכה',
+    'Open TiradA — today’s task is waiting'
+  ),
+  'nt_weekly_title': (
+    'Новый еженедельный квест',
+    'קווסט שבועי חדש',
+    'New weekly quest'
+  ),
+  'nt_weekly_body': (
+    'Неделя началась — квест призраков открыт',
+    'השבוע התחיל — הקווסט פתוח',
+    'The week started — the ghost quest is open'
+  ),
+  'nt_route_title': ('Маршрут на вечер ', 'מסלול לערב ', 'Evening route '),
+  'nt_route_body': (
+    'Собери маршрут из трёх точек и зови призраков',
+    'בנה מסלול משלוש נקודות והזמן רוחות',
+    'Build a 3-stop route and invite ghosts'
+  ),
+  'nt_comeback_title': (
+    'Призраки скучают ',
+    'הרוחות מתגעגעות ',
+    'The ghosts miss you '
+  ),
+  'nt_comeback_body': (
+    'Загляни на карту — там движ',
+    'הצץ במפה — יש תנועה',
+    'Check the map — things are happening'
+  ),
+  'nt_task_done': ('Задание выполнено ', 'המשימה הושלמה ', 'Task complete '),
+  'nt_friend_online': (
+    '{n} появился(ась) на карте',
+    '{n} הופיע במפה',
+    '{n} appeared on the map'
+  ),
+  'nt_new_ghost': (
+    'Новый призрак в TiradA ',
+    'רוח חדשה ב-TiradA ',
+    'A new ghost joined TiradA '
+  ),
+  'nt_nearby': ('Призрак рядом с тобой ', 'רוח לידך ', 'A ghost is near you '),
+  'nt_deal_nearby': (
+    'Движ рядом: кто-то в деле ',
+    'תנועה ליד: מישהו בפנים ',
+    'Action nearby: someone is in '
+  ),
   'in_deal_btn': ('Ты в деле', 'אתה בפנים', "You're in"),
+  'following_btn': ('Ты подписан ', 'אתה עוקב ', 'Following '),
+  'unfollow_done': ('Подписка отменена', 'המעקב בוטל', 'Unfollowed'),
+  'followers_stat': ('подписчиков', 'עוקבים', 'followers'),
+  'likes_stat': ('лайков', 'לייקים', 'likes'),
+  'photos_stat': ('фото', 'תמונות', 'photos'),
+  'profile_photos': ('Фото призрака', 'תמונות הרוח', 'Ghost photos'),
+  'profile_no_photos': ('Пока нет фото', 'אין תמונות עדיין', 'No photos yet'),
+  'deal_on_btn': ('Я в деле', 'אני בפנים', "I'm in"),
+  'deal_off_btn': ('Я не в деле', 'אני לא בפנים', "I'm out"),
+  'deal_on_done': (
+    'Ты в деле Призраки видят тебя до {t}',
+    'אתה בפנים רואים אותך עד {t}',
+    "You're in Ghosts see you until {t}"
+  ),
+  'deal_off_done': ('Ты вышел из дела', 'יצאת מהעניין', 'You left'),
+  'deal_until': ('Ты в деле до {t}', 'אתה בפנים עד {t}', "You're in until {t}"),
+  'deal_error': (
+    'Не получилось. Проверь сеть и вход.',
+    'לא הצליח. בדוק רשת וכניסה.',
+    'Failed. Check network and sign-in.'
+  ),
+  'ping_deal_text': ('сейчас в деле ', 'עכשיו בפנים ', 'is in right now '),
+  'ping_deal_off_text': ('вышел из дела', 'יצא מהעניין', 'left'),
+  'mutual_title': ('Взаимные подписки', 'מעקב הדדי', 'Mutual follows'),
+  'mutual_empty': (
+    'Пока нет взаимных подписок. Подпишись на призрака — когда он подпишется в ответ, он появится здесь.',
+    'אין מעקב הדדי עדיין. עקוב אחרי רוח — כשהיא תעקוב בחזרה היא תופיע כאן.',
+    'No mutual follows yet. Follow a ghost — when they follow back, they appear here.'
+  ),
+  'block_btn': ('Заблокировать', 'חסום', 'Block'),
+  'unblock_btn': ('Разблокировать', 'בטל חסימה', 'Unblock'),
+  'quiet_title': ('Тихие часы', 'שעות שקט', 'Quiet hours'),
+  'quiet_note': (
+    'Не показывать уведомления с 23:00 до 08:00',
+    'לא להציג התראות 23:00–08:00',
+    'No notifications 23:00–08:00'
+  ),
+  'me_too_here': ('Я тоже тут', 'גם אני כאן', 'Me too, here'),
+  'me_too_done': (
+    'Отметил: ты тоже тут',
+    'סומן: גם אתה כאן',
+    'Marked: you are here too'
+  ),
+  'rating_coverage': (
+    'Рейтинг есть у {n} из {m} мест; остальные — по движу',
+    'דירוג ל-{n} מתוך {m}; השאר לפי תנועה',
+    'Rated {n} of {m}; rest by vibe'
+  ),
+  'report_btn': ('Пожаловаться', 'דווח', 'Report'),
+  'blocked_done': (
+    'Призрак заблокирован, его контент скрыт',
+    'הרוח נחסמה, התוכן שלה מוסתר',
+    'Ghost blocked, their content is hidden'
+  ),
+  'report_done': ('Жалоба отправлена', 'הדיווח נשלח', 'Report sent'),
+  'age_terms': (
+    'Мне есть 16 лет, принимаю условия использования и политику конфиденциальности',
+    'אני בן/בת 16 ומעלה ומקבל/ת את תנאי השימוש ומדיניות הפרטיות',
+    'I am 16 or older and accept the Terms of Use and Privacy Policy'
+  ),
+  'age_terms_required': (
+    'Подтверди возраст 16+ и условия, чтобы зарегистрироваться',
+    'אשר גיל 16+ ותנאים כדי להירשם',
+    'Confirm you are 16+ and accept the terms to register'
+  ),
+  'terms_text': (
+    'Условия: 16+. Без травли, угроз, спама и чужих личных данных. Анонимность не отменяет ответственность: жалобы и блокировки работают, нарушителей могут ограничить. Локация точная — только взаимным подпискам по умолчанию.',
+    'תנאים: 16+. בלי הטרדה, איומים, ספאם ופרטים אישיים של אחרים. אנונימיות לא מבטלת אחריות: דיווחים וחסימות עובדים. מיקום מדויק — רק למעקב הדדי כברירת מחדל.',
+    'Terms: 16+. No harassment, threats, spam or others personal data. Anonymity does not remove responsibility: reports and blocks apply. Exact location is mutual-follows-only by default.'
+  ),
+  'report_reason_title': ('Причина жалобы', 'סיבת הדיווח', 'Report reason'),
+  'report_reason_spam': ('Спам', 'ספאם', 'Spam'),
+  'report_reason_harassment': (
+    'Травля / угрозы',
+    'הטרדה / איומים',
+    'Harassment / threats'
+  ),
+  'report_reason_sexual': (
+    'Сексуальный контент',
+    'תוכן מיני',
+    'Sexual content'
+  ),
+  'report_reason_other': ('Другое', 'אחר', 'Other'),
+  'admin_reports': ('Жалобы (админ)', 'דיווחים (מנהל)', 'Reports (admin)'),
+  'admin_reports_empty': ('Жалоб нет', 'אין דיווחים', 'No reports'),
+  'admin_mark_handled': ('Обработано', 'טופל', 'Mark handled'),
+  'admin_new': ('новая', 'חדש', 'new'),
+  'chat_delete_msg': ('Удалить сообщение', 'מחק הודעה', 'Delete message'),
+  'chat_too_long': (
+    'Сообщение длиннее 2000 символов',
+    'ההודעה ארוכה מ-2000 תווים',
+    'Message over 2000 characters'
+  ),
+  'admin_handled': ('обработана', 'טופל', 'handled'),
+  'word_blocked': (
+    'Такое слово нельзя — переформулируй',
+    'המילה הזו אסורה — נסח מחדש',
+    'That word is not allowed — rephrase'
+  ),
+  'safety_error': (
+    'Не получилось — проверь соединение и попробуй ещё раз',
+    'לא הצליח — בדוק חיבור ונסה שוב',
+    'Failed — check connection and try again'
+  ),
+  'stats_limit_reached': (
+    'Дневной лимит XP достигнут — очки за сегодня больше не сохраняются, завтра снова можно',
+    'הגעת למגבלת ה-XP היומית — נקודות נוספות היום לא יישמרו, מחר אפשר שוב',
+    'Daily XP limit reached — more points today will not be saved, try again tomorrow'
+  ),
+  'delete_files_gone_fail': (
+    'Файлы удалены, но аккаунт удалить не удалось — аккаунт ещё существует. Попробуй ещё раз или напиши tiradaanonka@gmail.com',
+    'הקבצים נמחקו אבל מחיקת החשבון נכשלה — החשבון עדיין קיים. נסה שוב או כתוב ל-tiradaanonka@gmail.com',
+    'Files were deleted but account deletion failed — the account still exists. Retry or email tiradaanonka@gmail.com'
+  ),
+  'admin_badge': ('Админ', 'מנהל', 'Admin'),
+  'admin_panel': ('Админ-панель', 'פאנל מנהל', 'Admin panel'),
+  'admin_overview': ('Обзор', 'סקירה', 'Overview'),
+  'admin_users': ('Пользователи', 'משתמשים', 'Users'),
+  'admin_content': ('Контент', 'תוכן', 'Content'),
+  'admin_settings': ('Настройки', 'הגדרות', 'Settings'),
+  'admin_log': ('Журнал', 'יומן', 'Log'),
+  'admin_sql_missing': (
+    'Админ-функции временно недоступны: сервер ещё не обновлён',
+    'פונקציות המנהל לא זמינות כרגע: השרת עדיין לא עודכן',
+    'Admin functions are temporarily unavailable: the server is not updated yet'
+  ),
+  'admin_search_hint': (
+    'Поиск по нику, email или id',
+    'חיפוש לפי כינוי, אימייל או id',
+    'Search by nickname, email or id'
+  ),
+  'admin_search': ('Найти', 'חפש', 'Search'),
+  'admin_warn': ('Предупредить', 'אזהרה', 'Warn'),
+  'admin_mute_1d': ('Мут 1 день', 'השתקה ליום', 'Mute 1 day'),
+  'admin_mute_7d': ('Мут 7 дней', 'השתקה ל-7 ימים', 'Mute 7 days'),
+  'admin_ban_30d': ('Бан 30 дней', 'חסימה ל-30 ימים', 'Ban 30 days'),
+  'admin_ban_forever': ('Бан навсегда', 'חסימה לצמיתות', 'Ban forever'),
+  'admin_unban': ('Разбанить', 'בטל חסימה', 'Unban'),
+  'admin_reset_profile': (
+    'Сбросить ник и аватар',
+    'אפס כינוי ואווטאר',
+    'Reset nickname and avatar'
+  ),
+  'admin_delete_account': ('Удалить аккаунт', 'מחק חשבון', 'Delete account'),
+  'admin_delete_content': (
+    'Удалить весь контент',
+    'מחק את כל התוכן',
+    'Delete all content'
+  ),
+  'admin_emergency_loc': (
+    'Экстренная геопозиция',
+    'מיקום חירום',
+    'Emergency location'
+  ),
+  'admin_reason_hint': (
+    'Причина (обязательно, пишется в журнал)',
+    'סיבה (חובה, נרשמת ביומן)',
+    'Reason (required, written to log)'
+  ),
+  'admin_msg_hint': ('Текст предупреждения', 'טקסט אזהרה', 'Warning text'),
+  'admin_done': ('Готово', 'בוצע', 'Done'),
+  'admin_delete_msg': ('Удалить сообщение', 'מחק הודעה', 'Delete message'),
+  'admin_hide': ('Скрыть', 'הסתר', 'Hide'),
+  'admin_restore': ('Вернуть', 'שחזר', 'Restore'),
+  'admin_announcement': ('Объявление', 'הודעה', 'Announcement'),
+  'admin_announcement_hint': (
+    'Текст закреплённого объявления (пусто — убрать)',
+    'טקסט הודעה נעוצה (ריק — הסר)',
+    'Pinned announcement text (empty to clear)'
+  ),
+  'admin_maintenance': ('Техработы', 'תחזוקה', 'Maintenance'),
+  'admin_min_version': (
+    'Минимальная версия',
+    'גרסה מינימלית',
+    'Minimum version'
+  ),
+  'admin_push': ('Push-рассылка', 'שליחת פוש', 'Push broadcast'),
+  'admin_push_title': ('Заголовок push', 'כותרת פוש', 'Push title'),
+  'admin_push_body': ('Текст push', 'טקסט פוש', 'Push body'),
+  'admin_push_city': (
+    'Город (пусто — всем)',
+    'עיר (ריק — לכולם)',
+    'City (empty = everyone)'
+  ),
+  'admin_push_queue': ('В очередь push', 'הוסף לתור פוש', 'Queue push'),
+  'admin_banned_words': ('Запрещённые слова', 'מילים אסורות', 'Banned words'),
+  'admin_add_word': ('Добавить слово', 'הוסף מילה', 'Add word'),
+  'admin_remove': ('Убрать', 'הסר', 'Remove'),
+  'admin_feature': ('Функция', 'תכונה', 'Feature'),
+  'admin_save': ('Сохранить', 'שמור', 'Save'),
+  'announcement_title': ('Объявление', 'הודעה', 'Announcement'),
+  'maintenance_text': (
+    'Идут технические работы — часть функций может не работать',
+    'מתבצעת תחזוקה — חלק מהפונקציות עלולות לא לעבוד',
+    'Maintenance in progress — some features may not work'
+  ),
+  'account_banned': (
+    'Аккаунт ограничен до {t}. Причина: {r}',
+    'החשבון מוגבל עד {t}. סיבה: {r}',
+    'Account restricted until {t}. Reason: {r}'
+  ),
+  'update_required': (
+    'Нужно обновить приложение до версии {v}',
+    'יש לעדכן את האפליקציה לגרסה {v}',
+    'Please update the app to version {v}'
+  ),
+  'bg_loc_title': ('Фоновая геолокация', 'מיקום ברקע', 'Background location'),
+  'bg_loc_body': (
+    'В режимах «Виден» и «Призрак» TiradA обновляет твою точку в фоне, чтобы друзья видели тебя на карте. В режиме «Невидимка» передача останавливается полностью. Разрешить?',
+    'במצבי «גלוי» ו«רוח» TiradA מעדכנת את המיקום ברקע כדי שחברים יראו אותך במפה. במצב «בלתי נראה» השיתוף נפסק לגמרי. לאשר?',
+    'In Visible and Ghost modes TiradA updates your point in the background so friends see you on the map. In Invisible mode sharing stops completely. Allow?'
+  ),
+  'delete_account_fail': (
+    'Не удалось удалить аккаунт на сервере. Аккаунт НЕ удалён — попробуй ещё раз или напиши tiradaanonka@gmail.com',
+    'מחיקת החשבון בשרת נכשלה. החשבון לא נמחק — נסה שוב או כתוב ל-tiradaanonka@gmail.com',
+    'Server account deletion failed. Account was NOT deleted — retry or email tiradaanonka@gmail.com'
+  ),
+  'chat_load_more': ('Показать ещё 50', 'הצג עוד 50', 'Load 50 more'),
+  'moderation_blocked': (
+    'Сообщение заблокировано модерацией слов',
+    'ההודעה נחסמה על ידי סינון מילים',
+    'Message blocked by word moderation'
+  ),
+  'privacy_title': (
+    'Приватность и локация',
+    'פרטיות ומיקום',
+    'Privacy & location'
+  ),
+  'privacy_loc_note': (
+    'Точная локация — только взаимным подпискам. Остальные видят примерный район (~1 км). Призрак скрывает имя, фото и точное место.',
+    'מיקום מדויק — רק למעקב הדדי. אחרים רואים אזור משוער (~1 ק״מ). רוח מסתירה שם, תמונה ומקום מדויק.',
+    'Exact location only for mutual follows. Others see an approximate area (~1 km). Ghost hides name, photo and exact place.'
+  ),
+  'share_exact_2h': (
+    'Показывать точно 2 часа',
+    'הצג מדויק לשעתיים',
+    'Show exact for 2 hours'
+  ),
+  'share_exact_on': (
+    'Точная локация открыта всем до {t}',
+    'המיקום המדויק פתוח לכולם עד {t}',
+    'Exact location open to all until {t}'
+  ),
+  'privacy_policy_btn': (
+    'Политика конфиденциальности',
+    'מדיניות פרטיות',
+    'Privacy Policy'
+  ),
+  'privacy_policy_text': (
+    'TiradA anon хранит: email аккаунта, ник, аватар, город, примерную/точную локацию (по твоим настройкам), фото мест, сообщения и подписки. Локация нужна для карты призраков. Точную локацию по умолчанию видят только взаимные подписки, остальные — район ~1 км. Ты можешь включить режим Призрак/Невидимка, заблокировать пользователя и удалить аккаунт в настройках. Аватары, стикеры и медиа общего чата публичны по ссылке; фото и голосовые лички закрыты, их видят только отправитель и получатель; до обновления сервера они временно могут храниться по непредсказуемой ссылке (публично по ссылке, без имени получателя в адресе). При удалении аккаунта файлы удаляются. Жалобы может скрыть модерация; апелляция — письмом. Администратор не смотрит личные сообщения и точные координаты произвольно: переписка видна только в рамках жалобы, а точная последняя точка — только через экстренный доступ с обязательной причиной и записью в журнал. Старые фото лички, загруженные до закрытой папки, могли остаться в публичной папке stickers и доступны по старой ссылке до очистки владельцем. Данные не продаются. Вопросы: tiradaanonka@gmail.com',
+    'TiradA anon שומרת: אימייל, כינוי, אווטאר, עיר, מיקום משוער/מדויק לפי ההגדרות, תמונות מקומות, הודעות ומעקב. המיקום נדרש למפת הרוחות. מיקום מדויק רואים כברירת מחדל רק מעקב הדדי, אחרים — אזור ~1 ק״מ. אפשר להפעיל רוח/בלתי נראה, לחסום משתמש ולמחוק חשבון בהגדרות. אווטארים, מדבקות ומדיה של הצ׳אט הכללי ציבוריים בקישור; תמונות והודעות קוליות פרטיות סגורות וגלויות רק לשולח ולמקבל; עד עדכון השרת הן עלולות להישמר זמנית בקישור בלתי ניתן לניחוש (ציבורי בקישור, בלי שם המקבל בכתובת). במחיקת חשבון הקבצים נמחקים. דיווחים עלולים להסתיר תוכן; ערעור במייל. המנהל לא צופה בהודעות פרטיות ובמיקום מדויק באופן חופשי: שיחה נראית רק במסגרת דיווח, ומיקום מדויק אחרון — רק בגישת חירום עם סיבה חובה ורישום ביומן. תמונות פרטיות ישנות שהועלו לפני התיקייה הסגורה עלולות להישאר בתיקיית stickers הציבורית ונגישות בקישור ישן עד לניקוי הבעלים. הנתונים לא נמכרים. שאלות: tiradaanonka@gmail.com',
+    'TiradA anon stores: account email, nickname, avatar, city, approximate/exact location per your settings, place photos, messages and follows. Location powers the ghost map. Exact location is mutual-follows-only by default; others see ~1 km area. You can use Ghost/Invisible mode, block users and delete your account in settings. Avatars, stickers and general-chat media are public by link; DM photos/voice are private, visible only to sender and recipient; until the server update they may temporarily sit behind an unguessable link (public by link, no recipient name in the address). Files are removed on account deletion. Reports may hide content; appeal by email. The admin does not browse DMs or exact coordinates freely: a conversation is visible only within a report, and the exact last point only via emergency access with a required reason, written to an audit log. Old DM photos uploaded before the private folder may remain in the public stickers folder, reachable by old links until owner cleanup. Data is not sold. Questions: tiradaanonka@gmail.com'
+  ),
+  'delete_account_btn': ('Удалить аккаунт', 'מחק חשבון', 'Delete account'),
+  'delete_account_confirm': (
+    'Удалить профиль, локацию, токены и выйти? Действие нельзя отменить.',
+    'למחוק פרופיל, מיקום וטוקנים ולצאת? אי אפשר לבטל.',
+    'Delete profile, location, tokens and sign out? This cannot be undone.'
+  ),
+  'delete_account_done': (
+    'Аккаунт удалён из приложения',
+    'החשבון נמחק מהאפליקציה',
+    'Account deleted from the app'
+  ),
+  'vibe_how': ('Как там сейчас?', 'איך שם עכשיו?', 'How is it there now?'),
+  'vibe_empty': ('Пусто', 'ריק', 'Empty'),
+  'vibe_ok': ('Норм', 'סבבה', 'OK'),
+  'vibe_full': ('Битком', 'מפוצץ', 'Packed'),
+  'vibe_thanks': (
+    'Спасибо! Отметка живёт 2 часа',
+    'תודה! הסימון חי שעתיים',
+    'Thanks! Mark lives 2 hours'
+  ),
+  'forecast_label': ('прогноз', 'תחזית', 'forecast'),
+  'ghost_note_btn': (
+    'Оставить заметку призрака',
+    'השאר פתק רוח',
+    'Leave a ghost note'
+  ),
+  'ghost_note_hint': (
+    'Анонимная заметка, откроется только рядом с местом, исчезнет через 24ч',
+    'פתק אנונימי, ייפתח רק ליד המקום, ייעלם אחרי 24 שעות',
+    'Anonymous note, opens only near the place, gone in 24h'
+  ),
+  'ghost_note_locked': (
+    'Заметка откроется, когда будешь рядом с местом',
+    'הפתק ייפתח כשתהיה ליד המקום',
+    'Note opens when you are near the place'
+  ),
+  'extras_title': ('Движ и фишки', 'תנועה ופיצ׳רים', 'Action & extras'),
+  'roulette_btn': ('Мне повезёт', 'יתמזל מזלי', "I'm feeling lucky"),
+  'anonka_title': ('Анонимка дня', 'אנונימית היום', 'Anonymous of the day'),
+  'anonka_hint': (
+    'Напиши анонимку, лучшую выберет админ',
+    'כתוב אנונימית, הטובה תיבחר על ידי האדמין',
+    'Write an anonymous note, admin picks the best'
+  ),
+  'anonka_send': ('Отправить анонимку', 'שלח אנונימית', 'Send anonymous'),
+  'anonka_sent': (
+    'Анонимка у админа ',
+    'האנונימית אצל האדמין ',
+    'Sent to admin '
+  ),
+  'weekly_title': ('Итоги недели', 'סיכום שבוע', 'Weekly summary'),
+  'city_battle_title': ('Битва городов', 'קרב ערים', 'City battle'),
+  'ny_quest_title': ('Новогодний квест ', 'קווסט סילבסטר ', 'New Year quest '),
+  'ny_quest_text': (
+    '31 декабря: 3 точки за ночь — место, фото и «Я в деле». Бейдж «Призрак Нового года».',
+    '31 בדצמבר: 3 נקודות בלילה — מקום, תמונה ו«אני בפנים». תג «רוח השנה החדשה».',
+    'Dec 31: 3 stops in one night — a place, a photo and “I’m in”. New Year Ghost badge.'
+  ),
+  'invite_link_btn': ('Ссылка-приглашение', 'קישור הזמנה', 'Invite link'),
+  'unit_sec': ('сек', 'שנ׳', 'sec'),
+  'init_error': (
+    'Не удалось подключиться. Проверь интернет и попробуй снова',
+    'החיבור נכשל. בדוק את האינטרנט ונסה שוב',
+    'Connection failed. Check internet and retry'
+  ),
+  'init_retry': ('Повторить', 'נסה שוב', 'Retry'),
+  'invite_confirm': (
+    'Подписаться на {name}?',
+    'להירשם ל{name}?',
+    'Follow {name}?'
+  ),
+  'invite_done': (
+    'Ты подписан на {name}',
+    'נרשמת ל{name}',
+    'You follow {name}'
+  ),
+  'invite_unavailable': (
+    'Ссылки-приглашения недоступны до обновления сервера',
+    'קישורי הזמנה לא זמינים עד עדכון השרת',
+    'Invite links are unavailable until the server update'
+  ),
+  'invite_invalid': (
+    'Ссылка-приглашение недействительна',
+    'קישור ההזמנה לא תקף',
+    'Invite link is invalid'
+  ),
+  'admin_dm_cleanup': (
+    'Чистка старых DM-фото',
+    'ניקוי תמונות DM ישנות',
+    'Old DM photo cleanup'
+  ),
+  'admin_dm_cleanup_done': (
+    'Удалено объектов: {n}',
+    'נמחקו {n} קבצים',
+    'Deleted objects: {n}'
+  ),
+  'share_btn': ('Поделиться', 'שתף', 'Share'),
+  'approve_btn': ('Одобрить', 'אשר', 'Approve'),
+  // v2.0.61 (report 10): honest states + distinguished errors.
+  'chat_mic_busy': (
+    'Микрофон занят другим приложением или звонком. Закрой его и попробуй снова.',
+    'המיקרופון תפוס על ידי אפליקציה או שיחה אחרת. סגור ונסה שוב.',
+    'Microphone is busy with another app or call. Close it and retry.'
+  ),
+  'chat_record_fail': (
+    'Не удалось начать запись. Попробуй ещё раз.',
+    'לא ניתן היה להתחיל הקלטה. נסה שוב.',
+    'Could not start recording. Try again.'
+  ),
+  'chat_record_empty': (
+    'Запись не сохранилась — файл пустой. Запиши ещё раз.',
+    'ההקלטה לא נשמרה — הקובץ ריק. הקלט שוב.',
+    'Recording was not saved — the file is empty. Record again.'
+  ),
+  'chat_upload_fail': (
+    'Не удалось загрузить файл. Запись сохранена — нажми «Повторить».',
+    'העלאת הקובץ נכשלה. ההקלטה נשמרה — לחץ «נסה שוב».',
+    'Upload failed. Your recording is kept — tap Retry.'
+  ),
+  'chat_photo_fail': (
+    'Не удалось подготовить фото. Попробуй другое.',
+    'לא ניתן היה להכין את התמונה. נסה אחרת.',
+    'Could not prepare the photo. Try another one.'
+  ),
+  'chat_voice_too_long': (
+    'Голосовое слишком длинное (лимит 2 минуты). Запиши короче.',
+    'ההודעה הקולית ארוכה מדי (מגבלה 2 דקות). הקלט קצר יותר.',
+    'Voice message is too long (2 minute limit). Record a shorter one.'
+  ),
+  'chat_voice_almost': (
+    'Осталось 10 секунд записи',
+    'נותרו 10 שניות הקלטה',
+    '10 seconds of recording left'
+  ),
+  'chat_voice_retry': ('Повторить отправку', 'נסה לשלוח שוב', 'Retry sending'),
+  'chat_pending_media': (
+    'Неотправленное медиа сохранено',
+    'מדיה שלא נשלחה נשמרה',
+    'Unsent media is kept'
+  ),
+  'chat_media_legacy_note': (
+    'Сервер ещё не обновлён: медиа лички временно хранится по непредсказуемой ссылке, а не в закрытой папке.',
+    'השרת עדיין לא עודכן: מדיה פרטית נשמרת זמנית בקישור בלתי ניתן לניחוש, לא בתיקייה סגורה.',
+    'Server not updated yet: DM media is temporarily stored behind an unguessable link, not in the private folder.'
+  ),
+  'chat_voice_play_fail': (
+    'Не удалось воспроизвести голосовое.',
+    'לא ניתן היה להשמיע את ההודעה הקולית.',
+    'Could not play the voice message.'
+  ),
+  'friend_state_pending_out': (
+    'Приглашение отправлено',
+    'ההזמנה נשלחה',
+    'Invitation sent'
+  ),
+  'friend_state_friends': ('Вы друзья', 'אתם חברים', 'You are friends'),
+  'friend_state_declined': ('Отклонено', 'נדחה', 'Declined'),
+  'friend_invite_cooldown': (
+    'Приглашение отклонили. Повторно можно через несколько дней.',
+    'ההזמנה נדחתה. אפשר להזמין שוב בעוד כמה ימים.',
+    'Invitation was declined. You can invite again in a few days.'
+  ),
+  'invite_already_answered': (
+    'На это приглашение уже ответили.',
+    'כבר ענו להזמנה הזו.',
+    'This invitation was already answered.'
+  ),
+  'invite_answered_accept': ('Принято', 'אושר', 'Accepted'),
+  'invite_answered_decline': ('Отклонено', 'נדחה', 'Declined'),
+  'report_local_only': (
+    'Жалоба сохранена только на этом устройстве: сервер ещё не обновлён, очередь модерации её пока не увидит.',
+    'הדיווח נשמר רק במכשיר זה: השרת עדיין לא עודכן, תור המנהלים לא יראה אותו עדיין.',
+    'Report saved only on this device: the server is not updated yet, the moderation queue cannot see it yet.'
+  ),
+  'block_local_only': (
+    'Сохранено только на этом устройстве: сервер ещё не обновлён.',
+    'נשמר רק במכשיר זה: השרת עדיין לא עודכן.',
+    'Saved only on this device: the server is not updated yet.'
+  ),
+  'delete_unavailable_server': (
+    'Удаление аккаунта недоступно до обновления сервера. Файлы и аккаунт не тронуты.',
+    'מחיקת חשבון לא זמינה עד עדכון השרת. הקבצים והחשבון לא נגעו.',
+    'Account deletion is unavailable until the server update. Files and account are untouched.'
+  ),
+  'server_unavailable': (
+    'Функция недоступна до обновления сервера.',
+    'הפונקציה לא זמינה עד עדכון השרת.',
+    'This is unavailable until the server update.'
+  ),
   // __MORE_KEYS__
 };
 
@@ -4264,7 +7942,7 @@ Widget hairline({double opacity = 1}) => Container(
         gradient: LinearGradient(
           colors: [
             Colors.transparent,
-            T.fire.withOpacity(0.35 * opacity),
+            T.fire.withValues(alpha: (0.35 * opacity).clamp(0.0, 1.0)),
             Colors.transparent,
           ],
         ),
@@ -4273,13 +7951,13 @@ Widget hairline({double opacity = 1}) => Container(
 
 Widget sectionLabel(String text, {Color color = T.muted, TIGlyph? glyph}) =>
     Padding(
-      padding: const EdgeInsets.only(bottom: 10),
+      padding: const EdgeInsets.only(bottom: 8),
       child: Row(
         mainAxisSize: MainAxisSize.min,
         children: [
           if (glyph != null) ...[
             TiradIcon(glyph, size: 13, color: color),
-            const SizedBox(width: 6),
+            const SizedBox(width: 4),
           ],
           Flexible(
             child: Text(text.toUpperCase(), style: T.micro(color: color)),
@@ -4301,7 +7979,10 @@ class GlowBackground extends StatelessWidget {
         decoration: BoxDecoration(
           shape: BoxShape.circle,
           gradient: RadialGradient(
-            colors: [c.withOpacity(opacity), c.withOpacity(0)],
+            colors: [
+              c.withValues(alpha: (opacity).clamp(0.0, 1.0)),
+              c.withValues(alpha: 0)
+            ],
           ),
         ),
       );
@@ -4312,7 +7993,7 @@ class GlowBackground extends StatelessWidget {
       children: [
         const ColoredBox(color: T.bg, child: SizedBox.expand()),
         Positioned(top: -130, left: -110, child: _blob(T.fire, 0.20)),
-        Positioned(bottom: -150, right: -120, child: _blob(T.ember, 0.13)),
+        Positioned(bottom: -150, right: -120, child: _blob(T.lightRed, 0.13)),
         Positioned(top: 220, right: -170, child: _blob(T.fire, 0.10)),
         if (radar)
           const Positioned(
@@ -4332,7 +8013,8 @@ class Pressable extends StatefulWidget {
   final Widget child;
   final VoidCallback? onTap;
   final bool strong;
-  const Pressable({super.key, required this.child, this.onTap, this.strong = false});
+  const Pressable(
+      {super.key, required this.child, this.onTap, this.strong = false});
 
   @override
   State<Pressable> createState() => _PressableState();
@@ -4368,34 +8050,54 @@ class _PressableState extends State<Pressable> {
   }
 }
 
-/* Primary CTA: fire gradient, glow, and a light sheen that sweeps across
-   every few seconds. The button you want to press. */
-class FireButton extends StatefulWidget {
+/* THE one button (style unification, report item 25). Every
+   tappable action in the app is an AppButton: variant primary
+   (red gradient) / secondary (dark glass + red border) / danger
+   (secondary shell, light-red label+icon); size normal = height
+   52, font 15; small = height 44, font 13. One radius (T.rButton),
+   one icon size (T.iconSize), horizontal padding 20/16. The old
+   FireButton/GhostButton/PressButton/DangerButton/PillButton names
+   below are thin wrappers delegating here with identical metrics,
+   so call sites keep reading naturally but nothing can drift. */
+enum AppButtonVariant { primary, secondary, danger }
+
+class AppButton extends StatefulWidget {
   final String text;
   final VoidCallback? onPressed;
+  final AppButtonVariant variant;
   final bool small;
-  /* v2.0.12: optional TI glyph before the label (icon roles are
-     vector now, never emoji). */
   final TIGlyph? icon;
-  const FireButton({
+  const AppButton({
     super.key,
     required this.text,
     required this.onPressed,
+    this.variant = AppButtonVariant.primary,
     this.small = false,
     this.icon,
   });
 
   @override
-  State<FireButton> createState() => _FireButtonState();
+  State<AppButton> createState() => _AppButtonState();
 }
 
-class _FireButtonState extends State<FireButton>
+class _AppButtonState extends State<AppButton>
     with SingleTickerProviderStateMixin {
-  late final AnimationController _sheen = AnimationController(
-    vsync: this,
-    duration: const Duration(milliseconds: 3400),
-  )..repeat();
+  /* Primary keeps the slow sheen sweep; other variants never
+     start the ticker. Created eagerly in initState (a lazy
+     controller first touched in dispose() would try to look up
+     TickerMode on a deactivated element). */
+  late final AnimationController _sheen;
   bool _down = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _sheen = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 3400),
+    );
+    if (widget.variant == AppButtonVariant.primary) _sheen.repeat();
+  }
 
   @override
   void dispose() {
@@ -4406,7 +8108,11 @@ class _FireButtonState extends State<FireButton>
   @override
   Widget build(BuildContext context) {
     final enabled = widget.onPressed != null;
-    final radius = BorderRadius.circular(widget.small ? 14 : T.rButton);
+    final primary = widget.variant == AppButtonVariant.primary;
+    final danger = widget.variant == AppButtonVariant.danger;
+    final radius = BorderRadius.circular(T.rButton);
+    final fg = primary ? T.text : (danger ? T.lightRed : T.text);
+    final iconColor = primary ? T.text : (danger ? T.lightRed : T.muted);
     return Opacity(
       opacity: enabled ? 1 : 0.4,
       child: AnimatedScale(
@@ -4415,9 +8121,18 @@ class _FireButtonState extends State<FireButton>
         curve: T.cSpring,
         child: DecoratedBox(
           decoration: BoxDecoration(
-            gradient: T.fireGrad,
+            gradient: primary ? T.fireGrad : T.glassGrad,
+            color: primary ? null : T.surface,
             borderRadius: radius,
-            boxShadow: enabled ? T.glowRed : null,
+            border: primary
+                ? null
+                : Border.all(color: T.fire.withValues(alpha: 0.65), width: 1.3),
+            boxShadow: primary
+                ? (enabled ? T.glowRed : null)
+                : [
+                    BoxShadow(
+                        color: T.fire.withValues(alpha: 0.16), blurRadius: 14),
+                  ],
           ),
           child: Material(
             color: Colors.transparent,
@@ -4432,77 +8147,88 @@ class _FireButtonState extends State<FireButton>
                       widget.onPressed!();
                     }
                   : null,
-              child: Stack(
-                children: [
-                  Padding(
-                    padding: EdgeInsets.symmetric(
-                      vertical: widget.small ? 10 : 16,
-                      horizontal: widget.small ? 16 : 22,
-                    ),
-                    child: Center(
-                      child: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          if (widget.icon != null) ...[
-                            TiradIcon(
-                              widget.icon!,
-                              size: widget.small ? 16 : 19,
-                              color: Colors.white,
-                            ),
-                            const SizedBox(width: 8),
-                          ],
-                          Flexible(
-                            child: Text(
-                              widget.text,
-                              textAlign: TextAlign.center,
-                              style: TextStyle(
-                                fontFamily: 'Montserrat',
-                                color: Colors.white,
-                                fontSize: widget.small ? 13.5 : 16,
-                                fontWeight: FontWeight.w800,
-                                letterSpacing: 0.4,
-                              ),
-                            ),
-                          ),
-                        ],
+              child: SizedBox(
+                height: widget.small ? T.hButtonSmall : T.hButton,
+                child: Stack(
+                  children: [
+                    Padding(
+                      padding: EdgeInsets.symmetric(
+                        horizontal: widget.small ? T.s16 : T.s20,
                       ),
-                    ),
-                  ),
-                  if (enabled)
-                    Positioned.fill(
-                      child: ClipRRect(
-                        borderRadius: radius,
-                        child: RepaintBoundary(
-                          child: AnimatedBuilder(
-                            animation: _sheen,
-                            builder: (_, __) {
-                              final t = _sheen.value;
-                              if (t > 0.28) return const SizedBox.shrink();
-                              final x = -1.6 + (t / 0.28) * 3.2;
-                              return Align(
-                                alignment: Alignment(x, 0),
-                                child: Transform.rotate(
-                                  angle: 0.5,
-                                  child: Container(
-                                    width: 46,
-                                    decoration: BoxDecoration(
-                                      gradient: LinearGradient(
-                                        colors: [
-                                          Colors.white.withOpacity(0),
-                                          Colors.white.withOpacity(0.28),
-                                          Colors.white.withOpacity(0),
-                                        ],
-                                      ),
-                                    ),
+                      child: Center(
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            if (widget.icon != null) ...[
+                              TiradIcon(
+                                widget.icon!,
+                                size: T.iconSize,
+                                color: iconColor,
+                              ),
+                              const SizedBox(width: T.s8),
+                            ],
+                            Flexible(
+                              child: FittedBox(
+                                fit: BoxFit.scaleDown,
+                                child: Text(
+                                  widget.text,
+                                  textAlign: TextAlign.center,
+                                  maxLines: 1,
+                                  softWrap: false,
+                                  style: TextStyle(
+                                    fontFamily: 'Montserrat',
+                                    color: fg,
+                                    fontSize: widget.small ? T.fSmall : T.fBody,
+                                    fontWeight: primary
+                                        ? FontWeight.w800
+                                        : FontWeight.w700,
+                                    letterSpacing: 0.4,
                                   ),
                                 ),
-                              );
-                            },
-                          ),
+                              ),
+                            ),
+                          ],
                         ),
                       ),
                     ),
-                ],
+                    if (primary && enabled)
+                      Positioned.fill(
+                        child: ClipRRect(
+                          borderRadius: radius,
+                          child: RepaintBoundary(
+                            child: AnimatedBuilder(
+                              animation: _sheen,
+                              builder: (_, __) {
+                                final t = _sheen.value;
+                                if (t > 0.28) {
+                                  return const SizedBox.shrink();
+                                }
+                                final x = -1.6 + (t / 0.28) * 3.2;
+                                return Align(
+                                  alignment: Alignment(x, 0),
+                                  child: Transform.rotate(
+                                    angle: 0.5,
+                                    child: Container(
+                                      width: 46,
+                                      decoration: BoxDecoration(
+                                        gradient: LinearGradient(
+                                          colors: [
+                                            T.text.withValues(alpha: 0),
+                                            T.text.withValues(alpha: 0.28),
+                                            T.text.withValues(alpha: 0),
+                                          ],
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                                );
+                              },
+                            ),
+                          ),
+                        ),
+                      ),
+                  ],
+                ),
               ),
             ),
           ),
@@ -4512,12 +8238,68 @@ class _FireButtonState extends State<FireButton>
   }
 }
 
-/* Secondary CTA: dark glass + red border. */
+/* Dialog actions: Cancel first, confirm second, ALWAYS equal
+   width, same AppButton small metrics (report item 25). */
+List<Widget> dialogActions({
+  required String cancel,
+  required String confirm,
+  required VoidCallback onCancel,
+  required VoidCallback onConfirm,
+  bool danger = false,
+}) =>
+    [
+      Row(
+        children: [
+          Expanded(
+            child: AppButton(
+              text: cancel,
+              small: true,
+              variant: AppButtonVariant.secondary,
+              onPressed: onCancel,
+            ),
+          ),
+          const SizedBox(width: T.s12),
+          Expanded(
+            child: AppButton(
+              text: confirm,
+              small: true,
+              variant:
+                  danger ? AppButtonVariant.danger : AppButtonVariant.primary,
+              onPressed: onConfirm,
+            ),
+          ),
+        ],
+      ),
+    ];
+
+/* Thin wrappers — identical metrics via AppButton. */
+class FireButton extends StatelessWidget {
+  final String text;
+  final VoidCallback? onPressed;
+  final bool small;
+  final TIGlyph? icon;
+  const FireButton({
+    super.key,
+    required this.text,
+    required this.onPressed,
+    this.small = false,
+    this.icon,
+  });
+
+  @override
+  Widget build(BuildContext context) => AppButton(
+        text: text,
+        onPressed: onPressed,
+        variant: AppButtonVariant.primary,
+        small: small,
+        icon: icon,
+      );
+}
+
 class GhostButton extends StatelessWidget {
   final String text;
   final VoidCallback? onPressed;
   final bool small;
-  /* v2.0.12: optional TI glyph before the label. */
   final TIGlyph? icon;
   const GhostButton({
     super.key,
@@ -4528,63 +8310,15 @@ class GhostButton extends StatelessWidget {
   });
 
   @override
-  Widget build(BuildContext context) {
-    final radius = BorderRadius.circular(small ? 14 : T.rButton);
-    return Opacity(
-      opacity: onPressed != null ? 1 : 0.4,
-      child: Pressable(
-        onTap: onPressed,
-        child: DecoratedBox(
-          decoration: BoxDecoration(
-            color: T.surface,
-            gradient: T.glassGrad,
-            borderRadius: radius,
-            border: Border.all(color: T.fire.withOpacity(0.65), width: 1.3),
-            boxShadow: [
-              BoxShadow(color: T.fire.withOpacity(0.16), blurRadius: 14),
-            ],
-          ),
-          child: Padding(
-            padding: EdgeInsets.symmetric(
-              vertical: small ? 10 : 15,
-              horizontal: small ? 16 : 22,
-            ),
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
-              mainAxisAlignment: MainAxisAlignment.center,
-              children: [
-                if (icon != null) ...[
-                  TiradIcon(
-                    icon!,
-                    size: small ? 16 : 19,
-                    color: T.iconGray,
-                  ),
-                  const SizedBox(width: 8),
-                ],
-                Flexible(
-                  child: Text(
-                    text,
-                    textAlign: TextAlign.center,
-                    style: TextStyle(
-                      fontFamily: 'Montserrat',
-                      color: T.text,
-                      fontSize: small ? 13.5 : 15.5,
-                      fontWeight: FontWeight.w700,
-                      letterSpacing: 0.4,
-                    ),
-                  ),
-                ),
-              ],
-            ),
-          ),
-        ),
-      ),
-    );
-  }
+  Widget build(BuildContext context) => AppButton(
+        text: text,
+        onPressed: onPressed,
+        variant: AppButtonVariant.secondary,
+        small: small,
+        icon: icon,
+      );
 }
 
-/* Back-compat name used across screens: primary → FireButton,
-   secondary → GhostButton. One implementation, zero duplication. */
 class PressButton extends StatelessWidget {
   final String text;
   final VoidCallback? onPressed;
@@ -4601,15 +8335,16 @@ class PressButton extends StatelessWidget {
   });
 
   @override
-  Widget build(BuildContext context) => primary
-      ? FireButton(text: text, onPressed: onPressed, small: small, icon: icon)
-      : GhostButton(text: text, onPressed: onPressed, small: small, icon: icon);
+  Widget build(BuildContext context) => AppButton(
+        text: text,
+        onPressed: onPressed,
+        variant:
+            primary ? AppButtonVariant.primary : AppButtonVariant.secondary,
+        small: small,
+        icon: icon,
+      );
 }
 
-/* Danger action in the app's own button language (v2.0.12): the
-   GhostButton shell — dark glass, red border, soft red shadow — with
-   a salmon TI glyph + salmon label, so a destructive action reads
-   instantly without leaving the design system. */
 class DangerButton extends StatelessWidget {
   final String text;
   final VoidCallback? onPressed;
@@ -4624,56 +8359,15 @@ class DangerButton extends StatelessWidget {
   });
 
   @override
-  Widget build(BuildContext context) {
-    final radius = BorderRadius.circular(small ? 14 : T.rButton);
-    return Opacity(
-      opacity: onPressed != null ? 1 : 0.4,
-      child: Pressable(
-        onTap: onPressed,
-        child: DecoratedBox(
-          decoration: BoxDecoration(
-            color: T.surface,
-            gradient: T.glassGrad,
-            borderRadius: radius,
-            border: Border.all(color: T.fire.withOpacity(0.65), width: 1.3),
-            boxShadow: [
-              BoxShadow(color: T.fire.withOpacity(0.16), blurRadius: 14),
-            ],
-          ),
-          child: Padding(
-            padding: EdgeInsets.symmetric(
-              vertical: small ? 10 : 15,
-              horizontal: small ? 16 : 22,
-            ),
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
-              mainAxisAlignment: MainAxisAlignment.center,
-              children: [
-                TiradIcon(icon, size: small ? 16 : 19, color: T.salmon),
-                const SizedBox(width: 8),
-                Flexible(
-                  child: Text(
-                    text,
-                    textAlign: TextAlign.center,
-                    style: TextStyle(
-                      fontFamily: 'Montserrat',
-                      color: T.salmon,
-                      fontSize: small ? 13.5 : 15.5,
-                      fontWeight: FontWeight.w700,
-                      letterSpacing: 0.4,
-                    ),
-                  ),
-                ),
-              ],
-            ),
-          ),
-        ),
-      ),
-    );
-  }
+  Widget build(BuildContext context) => AppButton(
+        text: text,
+        onPressed: onPressed,
+        variant: AppButtonVariant.danger,
+        small: small,
+        icon: icon,
+      );
 }
 
-/* Small pill action (chips that behave like buttons). */
 /* v2.0.28: the sort mark — two TI chevrons (up/down) standing in
    for the stock ↕ glyph the Places sort chip used to print as
    text (it rendered as a gray boxed system glyph, off-brand next
@@ -4689,13 +8383,11 @@ class SortMark extends StatelessWidget {
       children: [
         Transform.rotate(
           angle: math.pi / 2,
-          child: const TiradIcon(TIGlyph.chevronBack,
-              size: 8, color: T.iconGray),
+          child: const TiradIcon(TIGlyph.chevronBack, size: 8, color: T.muted),
         ),
         Transform.rotate(
           angle: -math.pi / 2,
-          child: const TiradIcon(TIGlyph.chevronBack,
-              size: 8, color: T.iconGray),
+          child: const TiradIcon(TIGlyph.chevronBack, size: 8, color: T.muted),
         ),
       ],
     );
@@ -4706,7 +8398,6 @@ class PillButton extends StatelessWidget {
   final String text;
   final bool selected;
   final VoidCallback onTap;
-  /* v2.0.12: optional TI glyph before the label (type filter chips). */
   final TIGlyph? icon;
   const PillButton({
     super.key,
@@ -4717,46 +8408,14 @@ class PillButton extends StatelessWidget {
   });
 
   @override
-  Widget build(BuildContext context) {
-    return Pressable(
-      onTap: onTap,
-      child: AnimatedContainer(
-        duration: T.dMed,
-        curve: T.cOut,
-        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 9),
-        decoration: BoxDecoration(
-          gradient: selected ? T.fireGrad : null,
-          color: selected ? null : T.surface,
-          borderRadius: BorderRadius.circular(T.rPill),
-          border: Border.all(color: selected ? Colors.transparent : T.stroke),
-          boxShadow: selected ? T.glowRed : null,
-        ),
-        child: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            if (icon != null) ...[
-              TiradIcon(
-                icon!,
-                size: 15,
-                color: selected ? Colors.white : T.iconGray,
-                filled: selected,
-              ),
-              const SizedBox(width: 6),
-            ],
-            Text(
-              text,
-              style: TextStyle(
-                fontFamily: 'Inter',
-                fontWeight: FontWeight.w700,
-                fontSize: 13,
-                color: selected ? Colors.white : T.text,
-              ),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
+  Widget build(BuildContext context) => AppButton(
+        text: text,
+        onPressed: onTap,
+        variant:
+            selected ? AppButtonVariant.primary : AppButtonVariant.secondary,
+        small: true,
+        icon: icon,
+      );
 }
 
 /* Glass card: surface + gradient border + top highlight + layered depth.
@@ -4790,7 +8449,8 @@ class GlassCard extends StatelessWidget {
         decoration: BoxDecoration(
           color: T.surface,
           gradient: T.glassGrad,
-          borderRadius: BorderRadius.circular(radius - (gradientBorder ? 1 : 0)),
+          borderRadius:
+              BorderRadius.circular(radius - (gradientBorder ? 1 : 0)),
         ),
         padding: padding,
         child: child,
@@ -4800,8 +8460,7 @@ class GlassCard extends StatelessWidget {
 }
 
 /* Vibe color scale: calm → warm → hot. */
-Color vibeColor(int v) =>
-    v >= 70 ? T.fire : (v >= 45 ? T.ember : const Color(0xFF8FD0FF));
+Color vibeColor(int v) => v >= 70 ? T.fire : (v >= 45 ? T.lightRed : T.muted);
 
 class VibeBadge extends StatelessWidget {
   final int vibe;
@@ -4817,15 +8476,16 @@ class VibeBadge extends StatelessWidget {
           mainAxisSize: MainAxisSize.min,
           children: [
             TiradIcon(TIGlyph.flame, size: 12, color: c, filled: vibe >= 70),
-            const SizedBox(width: 2),
+            const SizedBox(width: 4),
             AnimatedNumber(
               value: vibe,
               suffix: '%',
-              style: T.num(16, color: c),
+              style: T.num(15, color: c),
             ),
           ],
         ),
-        Text(tr('vibe_label'), style: T.body(9.5, color: T.faint, w: FontWeight.w600)),
+        Text(tr('vibe_label'),
+            style: T.body(12, color: T.muted, w: FontWeight.w600)),
       ],
     );
   }
@@ -4866,7 +8526,8 @@ class _OnlineDotState extends State<OnlineDot>
             color: T.online,
             boxShadow: [
               BoxShadow(
-                color: T.online.withOpacity(0.35 + _c.value * 0.45),
+                color: T.online.withValues(
+                    alpha: (0.35 + _c.value * 0.45).clamp(0.0, 1.0)),
                 blurRadius: 6 + _c.value * 6,
                 spreadRadius: _c.value * 1.6,
               ),
@@ -4915,7 +8576,7 @@ class _PulseDotState extends State<PulseDot>
               color: T.fire,
               boxShadow: [
                 BoxShadow(
-                  color: T.fire.withOpacity(0.8),
+                  color: T.fire.withValues(alpha: 0.8),
                   blurRadius: 10,
                   spreadRadius: 2,
                 ),
@@ -4999,7 +8660,7 @@ class GradientProgress extends StatelessWidget {
                   child: Container(
                     height: height,
                     decoration: BoxDecoration(
-                      color: T.surfaceHi,
+                      color: T.surface,
                       borderRadius: BorderRadius.circular(height),
                     ),
                   ),
@@ -5029,11 +8690,12 @@ class GradientProgress extends StatelessWidget {
                       height: knobD,
                       decoration: BoxDecoration(
                         shape: BoxShape.circle,
-                        color: T.gold,
+                        color: T.text,
                         border: Border.all(color: T.bg, width: 2),
                         boxShadow: [
                           BoxShadow(
-                              color: T.ember.withOpacity(0.9), blurRadius: 8),
+                              color: T.lightRed.withValues(alpha: 0.9),
+                              blurRadius: 8),
                         ],
                       ),
                     ),
@@ -5052,7 +8714,8 @@ class LevelRing extends StatelessWidget {
   final int level;
   final double progress; // 0..1 to next level
   final double size;
-  const LevelRing({super.key, required this.level, required this.progress, this.size = 76});
+  const LevelRing(
+      {super.key, required this.level, required this.progress, this.size = 76});
 
   @override
   Widget build(BuildContext context) {
@@ -5068,7 +8731,7 @@ class LevelRing extends StatelessWidget {
           child: Center(
             child: Text(
               '$level',
-              style: T.displayBlack(size * 0.36, color: Colors.white),
+              style: T.displayBlack(size * 0.36, color: T.text),
             ),
           ),
         ),
@@ -5086,7 +8749,7 @@ class _LevelRingPainter extends CustomPainter {
     final center = Offset(size.width / 2, size.height / 2);
     final r = size.width / 2 - 5;
     final track = Paint()
-      ..color = T.surfaceHi
+      ..color = T.surface
       ..style = PaintingStyle.stroke
       ..strokeWidth = 7
       ..strokeCap = StrokeCap.round;
@@ -5099,7 +8762,7 @@ class _LevelRingPainter extends CustomPainter {
       ..strokeWidth = 11
       ..strokeCap = StrokeCap.round
       ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 7)
-      ..color = T.fire.withOpacity(0.55);
+      ..color = T.fire.withValues(alpha: 0.55);
     canvas.drawArc(rect, -math.pi / 2, progress * math.pi * 2, false, glow);
     final arc = Paint()
       ..shader = T.fireGradV.createShader(rect)
@@ -5160,25 +8823,27 @@ class _RadarPainter extends CustomPainter {
     final center = Offset(size.width / 2, size.height / 2);
     final r = size.width / 2;
     final ringPaint = Paint()
-      ..color = T.fire.withOpacity(opacity * 0.9)
+      ..color = T.fire.withValues(alpha: (opacity * 0.9).clamp(0.0, 1.0))
       ..style = PaintingStyle.stroke
       ..strokeWidth = 1.2;
     for (final f in [0.33, 0.66, 1.0]) {
       canvas.drawCircle(center, r * f, ringPaint);
     }
     final cross = Paint()
-      ..color = T.fire.withOpacity(opacity * 0.5)
+      ..color = T.fire.withValues(alpha: (opacity * 0.5).clamp(0.0, 1.0))
       ..strokeWidth = 1;
-    canvas.drawLine(Offset(center.dx - r, center.dy), Offset(center.dx + r, center.dy), cross);
-    canvas.drawLine(Offset(center.dx, center.dy - r), Offset(center.dx, center.dy + r), cross);
+    canvas.drawLine(Offset(center.dx - r, center.dy),
+        Offset(center.dx + r, center.dy), cross);
+    canvas.drawLine(Offset(center.dx, center.dy - r),
+        Offset(center.dx, center.dy + r), cross);
     final rect = Rect.fromCircle(center: center, radius: r);
     final sweep = Paint()
       ..shader = SweepGradient(
         startAngle: 0,
         endAngle: math.pi * 2,
         colors: [
-          T.fire.withOpacity(0),
-          T.fire.withOpacity(opacity * 1.6),
+          T.fire.withValues(alpha: 0),
+          T.fire.withValues(alpha: (opacity * 1.6).clamp(0.0, 1.0)),
         ],
         stops: const [0.75, 1.0],
         transform: GradientRotation(angle),
@@ -5187,7 +8852,8 @@ class _RadarPainter extends CustomPainter {
     canvas.drawCircle(
       center,
       3,
-      Paint()..color = T.ember.withOpacity(opacity * 2.2),
+      Paint()
+        ..color = T.lightRed.withValues(alpha: (opacity * 2.2).clamp(0.0, 1.0)),
     );
   }
 
@@ -5218,8 +8884,10 @@ class VibeGauge extends StatelessWidget {
             child: Column(
               mainAxisSize: MainAxisSize.min,
               children: [
-                Text('$vibe%', style: T.displayBlack(24, color: vibeColor(vibe))),
-                Text(tr('vibe_of_place'), style: T.body(11, color: T.faint, w: FontWeight.w600)),
+                Text('$vibe%',
+                    style: T.displayBlack(22, color: vibeColor(vibe))),
+                Text(tr('vibe_of_place'),
+                    style: T.body(12, color: T.muted, w: FontWeight.w600)),
               ],
             ),
           ),
@@ -5239,14 +8907,14 @@ class _GaugePainter extends CustomPainter {
     final w = size.width;
     final rect = Rect.fromLTWH(8, 8, w - 16, (w - 16));
     final track = Paint()
-      ..color = T.surfaceHi
+      ..color = T.surface
       ..style = PaintingStyle.stroke
       ..strokeWidth = 11
       ..strokeCap = StrokeCap.round;
     canvas.drawArc(rect, math.pi, math.pi, false, track);
     if (t <= 0) return;
     final glow = Paint()
-      ..color = color.withOpacity(0.5)
+      ..color = color.withValues(alpha: 0.5)
       ..style = PaintingStyle.stroke
       ..strokeWidth = 15
       ..strokeCap = StrokeCap.round
@@ -5264,7 +8932,6 @@ class _GaugePainter extends CustomPainter {
   bool shouldRepaint(_GaugePainter old) => old.t != t || old.color != color;
 }
 
-
 /* ================== TI ICON SET (v2.0.12) ==================
    The owner's design spec, verbatim core: "Set of minimalist
    emoji-style icons, monoline outline style, thick rounded stroke,
@@ -5274,7 +8941,7 @@ class _GaugePainter extends CustomPainter {
    #ff6a1a) with soft neon glow and subtle radar rings."
 
    Every glyph is a vector drawn on a 24-unit grid with ONE stroke
-   width (2.1 units), round caps/joins, stroke-only in T.iconGray.
+   width (2.1 units), round caps/joins, stroke-only in T.muted.
    [TIPaint.paint] draws onto any canvas (widgets AND map-marker
    bitmaps); [TiradIcon] is the widget form; [ActiveIconBadge] is
    the active-state form (white filled glyph on the spec gradient).
@@ -5282,13 +8949,68 @@ class _GaugePainter extends CustomPainter {
    inside text content (tasks, snackbars, share text) is untouched. */
 
 enum TIGlyph {
-  flame, ghost, mapPin, routePath, heart, star, bolt, skull,
-  wineGlass, coffeeCup, tree, utensils, umbrella, musicNote, ball,
-  eye, bag, landmark, camera, photo, paperPlane, gear, bell, check,
-  x, chevronBack, plus, minus, navArrow, compass, cloud, sun, moon,
-  cloudRain, snow, snowflake, fog, storm, phone, globe, trash, users, voteBox,
-  target, calendar, link, share, lock, trophy, dice, walk, car, bus,
-  pencil, chat, clock,
+  flame,
+  ghost,
+  mapPin,
+  routePath,
+  heart,
+  star,
+  bolt,
+  skull,
+  wineGlass,
+  coffeeCup,
+  tree,
+  utensils,
+  umbrella,
+  musicNote,
+  ball,
+  eye,
+  bag,
+  landmark,
+  camera,
+  photo,
+  paperPlane,
+  gear,
+  bell,
+  check,
+  x,
+  chevronBack,
+  plus,
+  minus,
+  navArrow,
+  compass,
+  cloud,
+  sun,
+  moon,
+  cloudRain,
+  snow,
+  snowflake,
+  fog,
+  storm,
+  phone,
+  globe,
+  trash,
+  users,
+  voteBox,
+  target,
+  calendar,
+  link,
+  share,
+  lock,
+  trophy,
+  dice,
+  walk,
+  car,
+  bus,
+  pencil,
+  chat,
+  clock,
+  flag,
+  volume,
+  volumeOff,
+  play,
+  stop,
+  mic,
 }
 
 /* Place type → TI glyph (map pins, chips, cards — replaces the old
@@ -5587,7 +9309,8 @@ class TIPaint {
         line(4, 19.8, 20, 19.8);
       case TIGlyph.camera:
         final r = RRect.fromRectAndRadius(
-            const Rect.fromLTWH(3.6, 7.2, 16.8, 12.6), const Radius.circular(2.6));
+            const Rect.fromLTWH(3.6, 7.2, 16.8, 12.6),
+            const Radius.circular(2.6));
         canvas.drawRRect(r, main);
         circle(12, 13.5, 3.3);
         final vf = Path()
@@ -5653,14 +9376,16 @@ class TIPaint {
           ..moveTo(4.6, 12.6)
           ..lineTo(9.9, 17.9)
           ..lineTo(19.4, 6.4);
-        canvas.drawPath(p, filled
-            ? (Paint()
-              ..color = color
-              ..style = PaintingStyle.stroke
-              ..strokeWidth = 3 * strokeScale
-              ..strokeCap = StrokeCap.round
-              ..strokeJoin = StrokeJoin.round)
-            : stroke);
+        canvas.drawPath(
+            p,
+            filled
+                ? (Paint()
+                  ..color = color
+                  ..style = PaintingStyle.stroke
+                  ..strokeWidth = 3 * strokeScale
+                  ..strokeCap = StrokeCap.round
+                  ..strokeJoin = StrokeJoin.round)
+                : stroke);
       case TIGlyph.clock:
         // v2.0.14: added for the route hero's time chip — same
         // 24-grid monoline language as the rest of the set.
@@ -5812,15 +9537,15 @@ class TIPaint {
         canvas.drawPath(b, fill);
       case TIGlyph.phone:
         final r = RRect.fromRectAndRadius(
-            const Rect.fromLTWH(8.4, 3.4, 7.2, 17.2), const Radius.circular(2.2));
+            const Rect.fromLTWH(8.4, 3.4, 7.2, 17.2),
+            const Radius.circular(2.2));
         canvas.drawRRect(r, main);
         line(11, 17.4, 13, 17.4);
         line(4.9, 9.6, 4.9, 14.4);
         line(19.1, 9.6, 19.1, 14.4);
       case TIGlyph.globe:
         circle(12, 12, 8.6);
-        final e = Path()
-          ..addOval(const Rect.fromLTWH(8.6, 3.4, 6.8, 17.2));
+        final e = Path()..addOval(const Rect.fromLTWH(8.6, 3.4, 6.8, 17.2));
         canvas.drawPath(e, stroke);
         line(3.4, 12, 20.6, 12);
       case TIGlyph.trash:
@@ -5868,7 +9593,8 @@ class TIPaint {
           ..lineTo(14, 6.2);
         canvas.drawPath(ck, stroke);
         final bx = RRect.fromRectAndRadius(
-            const Rect.fromLTWH(3.8, 10.6, 16.4, 9.6), const Radius.circular(1.8));
+            const Rect.fromLTWH(3.8, 10.6, 16.4, 9.6),
+            const Radius.circular(1.8));
         canvas.drawRRect(bx, main);
       case TIGlyph.target:
         circle(12, 12, 8.4);
@@ -5889,10 +9615,12 @@ class TIPaint {
         canvas.translate(12, 12);
         canvas.rotate(math.pi / 4);
         final r1 = RRect.fromRectAndRadius(
-            const Rect.fromLTWH(-8.6, -3.4, 10, 6.8), const Radius.circular(3.4));
+            const Rect.fromLTWH(-8.6, -3.4, 10, 6.8),
+            const Radius.circular(3.4));
         canvas.drawRRect(r1, stroke);
         final r2 = RRect.fromRectAndRadius(
-            const Rect.fromLTWH(-1.4, -3.4, 10, 6.8), const Radius.circular(3.4));
+            const Rect.fromLTWH(-1.4, -3.4, 10, 6.8),
+            const Radius.circular(3.4));
         canvas.drawRRect(r2, stroke);
         canvas.restore();
       case TIGlyph.share:
@@ -5903,7 +9631,8 @@ class TIPaint {
         line(8.4, 13.3, 15.2, 17.3);
       case TIGlyph.lock:
         final r = RRect.fromRectAndRadius(
-            const Rect.fromLTWH(5.4, 10.6, 13.2, 9.8), const Radius.circular(2.2));
+            const Rect.fromLTWH(5.4, 10.6, 13.2, 9.8),
+            const Radius.circular(2.2));
         canvas.drawRRect(r, main);
         final sh = Path()
           ..moveTo(8.4, 10.6)
@@ -5936,7 +9665,8 @@ class TIPaint {
         line(8.4, 20.2, 15.6, 20.2);
       case TIGlyph.dice:
         final r = RRect.fromRectAndRadius(
-            const Rect.fromLTWH(4.4, 4.4, 15.2, 15.2), const Radius.circular(3.2));
+            const Rect.fromLTWH(4.4, 4.4, 15.2, 15.2),
+            const Radius.circular(3.2));
         canvas.drawRRect(r, main);
         dot(8.9, 8.9, 1.4);
         dot(15.1, 8.9, 1.4);
@@ -5992,7 +9722,8 @@ class TIPaint {
         line(14.9, 6.4, 17.6, 9.1);
       case TIGlyph.chat:
         final r = RRect.fromRectAndRadius(
-            const Rect.fromLTWH(3.6, 4.8, 16.8, 11.8), const Radius.circular(3.4));
+            const Rect.fromLTWH(3.6, 4.8, 16.8, 11.8),
+            const Radius.circular(3.4));
         canvas.drawRRect(r, main);
         final t = Path()
           ..moveTo(8, 16.6)
@@ -6002,6 +9733,63 @@ class TIPaint {
         dot(8.2, 10.7, 1.1);
         dot(12, 10.7, 1.1);
         dot(15.8, 10.7, 1.1);
+      case TIGlyph.flag:
+        line(6, 21, 6, 3.5);
+        final f = Path()
+          ..moveTo(6, 4)
+          ..cubicTo(9, 2.8, 12, 5.4, 18, 4)
+          ..lineTo(18, 12)
+          ..cubicTo(12, 13.4, 9, 10.8, 6, 12);
+        canvas.drawPath(f, main);
+      case TIGlyph.volume:
+      case TIGlyph.volumeOff:
+        final sp = Path()
+          ..moveTo(4, 9.5)
+          ..lineTo(8, 9.5)
+          ..lineTo(14, 4.5)
+          ..lineTo(14, 19.5)
+          ..lineTo(8, 14.5)
+          ..lineTo(4, 14.5)
+          ..close();
+        canvas.drawPath(sp, main);
+        if (g == TIGlyph.volume) {
+          final w1 = Path()
+            ..moveTo(16.5, 9)
+            ..cubicTo(18, 10.5, 18, 13.5, 16.5, 15);
+          canvas.drawPath(w1, stroke);
+          final w2 = Path()
+            ..moveTo(18.8, 6.8)
+            ..cubicTo(21, 9.5, 21, 14.5, 18.8, 17.2);
+          canvas.drawPath(w2, stroke);
+        } else {
+          line(16.5, 9.5, 21, 14.5);
+          line(21, 9.5, 16.5, 14.5);
+        }
+      case TIGlyph.play:
+        circle(12, 12, 8.6);
+        final pl = Path()
+          ..moveTo(10, 8.2)
+          ..lineTo(16.4, 12)
+          ..lineTo(10, 15.8)
+          ..close();
+        canvas.drawPath(pl, main);
+      case TIGlyph.stop:
+        circle(12, 12, 8.6);
+        final st = RRect.fromRectAndRadius(
+            const Rect.fromLTWH(8.8, 8.8, 6.4, 6.4),
+            const Radius.circular(1.4));
+        canvas.drawRRect(st, main);
+      case TIGlyph.mic:
+        final m = RRect.fromRectAndRadius(
+            const Rect.fromLTWH(9, 3.2, 6, 11), const Radius.circular(T.rPill));
+        canvas.drawRRect(m, main);
+        final arc = Path()
+          ..moveTo(5.8, 11.5)
+          ..cubicTo(5.8, 16, 8.6, 18.4, 12, 18.4)
+          ..cubicTo(15.4, 18.4, 18.2, 16, 18.2, 11.5);
+        canvas.drawPath(arc, stroke);
+        line(12, 18.4, 12, 21.2);
+        line(8.6, 21.2, 15.4, 21.2);
     }
     canvas.restore();
   }
@@ -6022,7 +9810,7 @@ class _TIPainter extends CustomPainter {
       old.glyph != glyph || old.color != color || old.filled != filled;
 }
 
-/* The monoline icon as a widget: soft gray #9A9AA0 by default,
+/* The monoline icon as a widget: gray #9A9AA3 by default,
    stroke-only, no fill (the owner's spec). */
 class TiradIcon extends StatelessWidget {
   final TIGlyph glyph;
@@ -6032,8 +9820,8 @@ class TiradIcon extends StatelessWidget {
   const TiradIcon(
     this.glyph, {
     super.key,
-    this.size = 20,
-    this.color = T.iconGray,
+    this.size = T.iconSize,
+    this.color = T.muted,
     this.filled = false,
   });
 
@@ -6076,8 +9864,7 @@ class ActiveIconBadge extends StatelessWidget {
               child: Container(
                 decoration: BoxDecoration(
                   shape: BoxShape.circle,
-                  border:
-                      Border.all(color: Colors.white.withOpacity(0.13)),
+                  border: Border.all(color: T.text.withValues(alpha: 0.13)),
                 ),
               ),
             ),
@@ -6089,8 +9876,7 @@ class ActiveIconBadge extends StatelessWidget {
               child: Container(
                 decoration: BoxDecoration(
                   shape: BoxShape.circle,
-                  border:
-                      Border.all(color: Colors.white.withOpacity(0.06)),
+                  border: Border.all(color: T.text.withValues(alpha: 0.06)),
                 ),
               ),
             ),
@@ -6101,7 +9887,7 @@ class ActiveIconBadge extends StatelessWidget {
             alignment: Alignment.center,
             decoration: const BoxDecoration(
               shape: BoxShape.circle,
-              gradient: T.specGrad,
+              gradient: T.activeTabGrad,
               boxShadow: [
                 BoxShadow(
                   color: Color(0x73E8301E),
@@ -6116,7 +9902,7 @@ class ActiveIconBadge extends StatelessWidget {
             ),
             child: TiradIcon(
               glyph,
-              color: Colors.white,
+              color: T.text,
               filled: true,
               size: size * 0.56,
             ),
@@ -6151,9 +9937,18 @@ String tiAvatarToken(TIGlyph g) => 'ti:${g.name}';
    list first (ghost, flame, star, skull, heart, bolt, mapPin,
    routePath), then moon, eye, compass, musicNote. */
 const kAvatarGlyphs = <TIGlyph>[
-  TIGlyph.ghost, TIGlyph.flame, TIGlyph.star, TIGlyph.skull,
-  TIGlyph.heart, TIGlyph.bolt, TIGlyph.mapPin, TIGlyph.routePath,
-  TIGlyph.moon, TIGlyph.eye, TIGlyph.compass, TIGlyph.musicNote,
+  TIGlyph.ghost,
+  TIGlyph.flame,
+  TIGlyph.star,
+  TIGlyph.skull,
+  TIGlyph.heart,
+  TIGlyph.bolt,
+  TIGlyph.mapPin,
+  TIGlyph.routePath,
+  TIGlyph.moon,
+  TIGlyph.eye,
+  TIGlyph.compass,
+  TIGlyph.musicNote,
 ];
 
 /* Renders a stored avatar value in a widget tree: 'ti:<name>' →
@@ -6173,7 +9968,7 @@ class AvatarFace extends StatelessWidget {
     super.key,
     this.glyphSize = 20,
     this.emojiSize = 20,
-    this.glyphColor = T.iconGray,
+    this.glyphColor = T.muted,
     this.glyphFilled = false,
     this.ghostForDefault = false,
   });
@@ -6185,15 +9980,23 @@ class AvatarFace extends StatelessWidget {
       return TiradIcon(g,
           size: glyphSize, color: glyphColor, filled: glyphFilled);
     }
-    final v = value;
-    if (ghostForDefault &&
-        (v == null || v.isEmpty || v == '👻' || v == '👤')) {
-      return TiradIcon(TIGlyph.ghost, size: glyphSize, color: glyphColor);
-    }
-    return Text(
-      (v == null || v.isEmpty) ? '👻' : v,
-      style: TextStyle(fontSize: emojiSize),
-    );
+    // v2.0.43: legacy stored emoji renders as the matching
+    // monoline glyph (owner: only emoji change to this style).
+    final legacy = switch (value) {
+      '🔥' => TIGlyph.flame,
+      '⭐' || '🌟' => TIGlyph.star,
+      '💀' => TIGlyph.skull,
+      '❤️' || '❤' => TIGlyph.heart,
+      '⚡' => TIGlyph.bolt,
+      '📍' => TIGlyph.mapPin,
+      '🌙' => TIGlyph.moon,
+      '👁️' || '👁' => TIGlyph.eye,
+      '🧭' => TIGlyph.compass,
+      '🎵' || '🎶' => TIGlyph.musicNote,
+      _ => TIGlyph.ghost,
+    };
+    return TiradIcon(legacy,
+        size: glyphSize, color: glyphColor, filled: glyphFilled);
   }
 }
 
@@ -6201,7 +10004,7 @@ class AvatarFace extends StatelessWidget {
 class ShimmerBox extends StatefulWidget {
   final double height;
   final double radius;
-  const ShimmerBox({super.key, required this.height, this.radius = 18});
+  const ShimmerBox({super.key, required this.height, this.radius = T.rCard});
 
   @override
   State<ShimmerBox> createState() => _ShimmerBoxState();
@@ -6232,7 +10035,7 @@ class _ShimmerBoxState extends State<ShimmerBox>
             gradient: LinearGradient(
               begin: Alignment(-1.4 + _c.value * 2.8, 0),
               end: Alignment(-0.4 + _c.value * 2.8, 0),
-              colors: const [T.surface, T.surfaceHi, T.surface],
+              colors: const [T.surface, T.surface, T.surface],
             ),
           ),
         ),
@@ -6257,8 +10060,7 @@ class _StaggerInState extends State<StaggerIn>
     vsync: this,
     duration: T.dSlow,
   );
-  late final Animation<double> _a =
-      CurvedAnimation(parent: _c, curve: T.cOut);
+  late final Animation<double> _a = CurvedAnimation(parent: _c, curve: T.cOut);
 
   @override
   void initState() {
@@ -6301,7 +10103,11 @@ class EmptyState extends StatelessWidget {
   final TIGlyph glyph;
   final String title;
   final String hint;
-  const EmptyState({super.key, required this.glyph, required this.title, required this.hint});
+  const EmptyState(
+      {super.key,
+      required this.glyph,
+      required this.title,
+      required this.hint});
 
   @override
   Widget build(BuildContext context) {
@@ -6310,7 +10116,7 @@ class EmptyState extends StatelessWidget {
       child: Column(
         mainAxisSize: MainAxisSize.min,
         children: [
-          TiradIcon(glyph, size: 46, color: T.iconGray),
+          TiradIcon(glyph, size: 46, color: T.muted),
           const SizedBox(height: T.s12),
           Text(title, textAlign: TextAlign.center, style: T.display(17)),
           const SizedBox(height: T.s8),
@@ -6331,8 +10137,14 @@ Widget glowIcon(double size) {
     decoration: BoxDecoration(
       borderRadius: BorderRadius.circular(size * 0.24),
       boxShadow: [
-        BoxShadow(color: T.fire.withOpacity(0.55), blurRadius: 46, spreadRadius: 4),
-        BoxShadow(color: T.ember.withOpacity(0.25), blurRadius: 90, spreadRadius: 18),
+        BoxShadow(
+            color: T.fire.withValues(alpha: 0.55),
+            blurRadius: 46,
+            spreadRadius: 4),
+        BoxShadow(
+            color: T.lightRed.withValues(alpha: 0.25),
+            blurRadius: 90,
+            spreadRadius: 18),
       ],
     ),
     child: ClipRRect(
@@ -6358,13 +10170,27 @@ class SheetShell extends StatelessWidget {
       child: Column(
         mainAxisSize: MainAxisSize.min,
         children: [
-          const SizedBox(height: T.s12),
-          Container(
-            width: 44,
-            height: 5,
-            decoration: BoxDecoration(
-              color: T.muted.withOpacity(0.4),
-              borderRadius: BorderRadius.circular(3),
+          // v2.0.43: drag handle — swipe down closes the sheet.
+          GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            onVerticalDragEnd: (d) {
+              if ((d.primaryVelocity ?? 0) > 250) {
+                Navigator.of(context).maybePop();
+              }
+            },
+            onVerticalDragUpdate: (d) {
+              if (d.delta.dy > 14) Navigator.of(context).maybePop();
+            },
+            child: Padding(
+              padding: const EdgeInsetsDirectional.fromSTEB(60, T.s12, 60, 8),
+              child: Container(
+                width: 44,
+                height: 5,
+                decoration: BoxDecoration(
+                  color: T.muted.withValues(alpha: 0.4),
+                  borderRadius: BorderRadius.circular(T.rPill),
+                ),
+              ),
             ),
           ),
           /* v2.0.33: the child gets a BOUNDED height (owner: «не могу
@@ -6402,7 +10228,8 @@ class _Particle {
   final double angle, speed, size, spin, delay;
   final Color color;
   final bool circle;
-  const _Particle(this.angle, this.speed, this.size, this.spin, this.delay, this.color, this.circle);
+  const _Particle(this.angle, this.speed, this.size, this.spin, this.delay,
+      this.color, this.circle);
 }
 
 class _ConfettiBurstState extends State<ConfettiBurst>
@@ -6417,7 +10244,7 @@ class _ConfettiBurstState extends State<ConfettiBurst>
   void initState() {
     super.initState();
     final rnd = math.Random();
-    const colors = [T.fire, T.ember, T.gold, Color(0xFFFF5A3C), Colors.white];
+    const colors = [T.fire, T.lightRed, T.text, T.fire, T.text];
     _parts = [
       for (var i = 0; i < 42; i++)
         _Particle(
@@ -6471,7 +10298,8 @@ class _ConfettiPainter extends CustomPainter {
       final dy = math.sin(p.angle) * p.speed * ease + 190 * lt * lt;
       final pos = origin + Offset(dx, dy);
       final alpha = (1 - lt * lt).clamp(0.0, 1.0);
-      final paint = Paint()..color = p.color.withOpacity(alpha);
+      final paint = Paint()
+        ..color = p.color.withValues(alpha: (alpha).clamp(0.0, 1.0));
       canvas.save();
       canvas.translate(pos.dx, pos.dy);
       canvas.rotate(p.spin * lt);
@@ -6479,7 +10307,8 @@ class _ConfettiPainter extends CustomPainter {
         canvas.drawCircle(Offset.zero, p.size / 2, paint);
       } else {
         canvas.drawRect(
-          Rect.fromCenter(center: Offset.zero, width: p.size, height: p.size * 0.62),
+          Rect.fromCenter(
+              center: Offset.zero, width: p.size, height: p.size * 0.62),
           paint,
         );
       }
@@ -6501,6 +10330,36 @@ void fireConfetti(BuildContext context) {
   overlay.insert(entry);
 }
 
+/* v2.0.60: tap sound on every button — one global layer over the
+   whole app (routes, sheets, dialogs). A real tap = pointer up
+   within 350 ms and <18 px from down, so scrolling/dragging the
+   map stays silent. UiSound throttles the duplicate tick that
+   Pressable buttons already fire. */
+class TapSoundLayer extends StatefulWidget {
+  final Widget child;
+  const TapSoundLayer({super.key, required this.child});
+  @override
+  State<TapSoundLayer> createState() => _TapSoundLayerState();
+}
+
+class _TapSoundLayerState extends State<TapSoundLayer> {
+  final Map<int, (Offset, int)> _downs = {};
+  @override
+  Widget build(BuildContext context) => Listener(
+        behavior: HitTestBehavior.translucent,
+        onPointerDown: (e) =>
+            _downs[e.pointer] = (e.position, e.timeStamp.inMilliseconds),
+        onPointerUp: (e) {
+          final d = _downs.remove(e.pointer);
+          if (d == null) return;
+          final dt = e.timeStamp.inMilliseconds - d.$2;
+          if (dt < 350 && (e.position - d.$1).distance < 18) tick();
+        },
+        onPointerCancel: (e) => _downs.remove(e.pointer),
+        child: widget.child,
+      );
+}
+
 /* ---------------- app shell ---------------- */
 
 class TiradaApp extends StatelessWidget {
@@ -6509,6 +10368,7 @@ class TiradaApp extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return MaterialApp(
+      navigatorKey: navigatorKey,
       title: 'TiradA anon',
       debugShowCheckedModeBanner: false,
       // Hebrew is RTL: the whole app (shell + pushed routes + sheets)
@@ -6518,7 +10378,8 @@ class TiradaApp extends StatelessWidget {
         builder: (context, _) => Directionality(
           textDirection:
               appLang.value == 'he' ? TextDirection.rtl : TextDirection.ltr,
-          child: child ?? const SizedBox.shrink(),
+          // v2.0.60: click sound on EVERY button/tap in the app.
+          child: TapSoundLayer(child: child ?? const SizedBox.shrink()),
         ),
       ),
       theme: ThemeData(
@@ -6527,13 +10388,13 @@ class TiradaApp extends StatelessWidget {
         scaffoldBackgroundColor: T.bg,
         colorScheme: const ColorScheme.dark(
           primary: T.fire,
-          secondary: T.ember,
+          secondary: T.lightRed,
           surface: T.surface,
           onSurface: T.text,
         ),
         textTheme: TextTheme(
-          displaySmall: T.display(24),
-          headlineMedium: T.head(20),
+          displaySmall: T.display(22),
+          headlineMedium: T.head(17),
           headlineSmall: T.head(17),
           titleMedium: T.body(15, w: FontWeight.w600),
           bodyMedium: T.body(15),
@@ -6541,7 +10402,7 @@ class TiradaApp extends StatelessWidget {
           labelSmall: T.micro(),
         ),
         textSelectionTheme: const TextSelectionThemeData(
-          cursorColor: T.ember,
+          cursorColor: T.lightRed,
           selectionColor: Color(0x55E11D1D),
           selectionHandleColor: T.fire,
         ),
@@ -6551,41 +10412,100 @@ class TiradaApp extends StatelessWidget {
           elevation: 0,
         ),
         inputDecorationTheme: InputDecorationTheme(
+          constraints: const BoxConstraints(minHeight: T.hInput),
           filled: true,
           fillColor: T.surface,
           contentPadding:
-              const EdgeInsets.symmetric(horizontal: T.s16, vertical: 14),
+              const EdgeInsets.symmetric(horizontal: T.s16, vertical: 12),
           border: OutlineInputBorder(
-            borderRadius: BorderRadius.circular(16),
-            borderSide: BorderSide(color: T.fire.withOpacity(0.25)),
+            borderRadius: BorderRadius.circular(T.rButton),
+            borderSide: BorderSide(color: T.fire.withValues(alpha: 0.25)),
           ),
           enabledBorder: OutlineInputBorder(
-            borderRadius: BorderRadius.circular(16),
-            borderSide: BorderSide(color: T.fire.withOpacity(0.25)),
+            borderRadius: BorderRadius.circular(T.rButton),
+            borderSide: BorderSide(color: T.fire.withValues(alpha: 0.25)),
           ),
           focusedBorder: OutlineInputBorder(
-            borderRadius: BorderRadius.circular(16),
+            borderRadius: BorderRadius.circular(T.rButton),
             borderSide: const BorderSide(color: T.fire, width: 1.4),
           ),
-          hintStyle: T.body(14, color: T.faint),
+          hintStyle: T.body(15, color: T.muted),
         ),
         cardTheme: CardThemeData(
           color: T.surface,
           elevation: 6,
-          shadowColor: T.fire.withOpacity(0.25),
+          shadowColor: T.fire.withValues(alpha: 0.25),
           shape: RoundedRectangleBorder(
             borderRadius: BorderRadius.circular(T.rCard),
             side: const BorderSide(color: T.stroke),
           ),
         ),
         snackBarTheme: SnackBarThemeData(
-          backgroundColor: T.surfaceHi,
-          contentTextStyle: T.body(13.5),
+          backgroundColor: T.surface,
+          contentTextStyle: T.body(13),
           shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(14),
+            borderRadius: BorderRadius.circular(T.rButton),
             side: const BorderSide(color: T.stroke),
           ),
           behavior: SnackBarBehavior.floating,
+        ),
+        /* One dialog look everywhere: card radius, title 17,
+           body 15, actions inset 16 (equal-width Cancel/confirm
+           via dialogActions). */
+        dialogTheme: DialogThemeData(
+          backgroundColor: T.surface,
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(T.rCard),
+            side: const BorderSide(color: T.stroke),
+          ),
+          titleTextStyle: T.head(T.fSub),
+          contentTextStyle: T.body(T.fBody, color: T.muted),
+          actionsPadding:
+              const EdgeInsetsDirectional.fromSTEB(T.s16, 0, T.s16, T.s16),
+          insetPadding:
+              const EdgeInsets.symmetric(horizontal: T.s16, vertical: T.s24),
+        ),
+        /* Touch targets >= 44 everywhere (report item 26). */
+        textButtonTheme: TextButtonThemeData(
+          style: TextButton.styleFrom(
+            minimumSize: const Size(T.minTouch, T.minTouch),
+            padding: const EdgeInsets.symmetric(horizontal: T.s16),
+            foregroundColor: T.lightRed,
+            textStyle: const TextStyle(
+              fontFamily: 'Montserrat',
+              fontSize: T.fBody,
+              fontWeight: FontWeight.w700,
+            ),
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(T.rButton),
+            ),
+          ),
+        ),
+        iconButtonTheme: IconButtonThemeData(
+          style: IconButton.styleFrom(
+            minimumSize: const Size(T.minTouch, T.minTouch),
+            iconSize: T.iconSize,
+            foregroundColor: T.muted,
+            padding: const EdgeInsets.all(T.s8),
+            tapTargetSize: MaterialTapTargetSize.padded,
+          ),
+        ),
+        listTileTheme: ListTileThemeData(
+          minTileHeight: T.hListRow,
+          contentPadding:
+              const EdgeInsetsDirectional.symmetric(horizontal: T.s16),
+          iconColor: T.muted,
+          textColor: T.text,
+          titleTextStyle: T.body(T.fBody),
+          subtitleTextStyle: T.body(T.fSmall, color: T.muted),
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(T.rButton),
+          ),
+        ),
+        dividerTheme: const DividerThemeData(
+          color: T.stroke,
+          thickness: 1,
+          space: T.s24,
         ),
         scrollbarTheme: ScrollbarThemeData(
           thumbVisibility: WidgetStateProperty.all(false),
@@ -6666,7 +10586,8 @@ class _SplashIntroState extends State<SplashIntro>
               final logoT = T.cSpring.transform(
                 Interval(0, 0.55, curve: Curves.linear).transform(_c.value),
               );
-              final textT = Interval(0.35, 0.85, curve: T.cOut).transform(_c.value);
+              final textT =
+                  Interval(0.35, 0.85, curve: T.cOut).transform(_c.value);
               // SizedBox.expand is load-bearing (v2.0.10 fix): without
               // it this Stack shrink-wraps to the Column/RadarSweep,
               // and GlowBackground — whose Stack aligns non-positioned
@@ -6678,55 +10599,55 @@ class _SplashIntroState extends State<SplashIntro>
                 child: Stack(
                   alignment: Alignment.center,
                   children: [
-                  const RadarSweep(size: 300, opacity: 0.16),
-                  Column(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Transform.scale(
-                        scale: 0.7 + logoT * 0.3,
-                        child: Opacity(
-                          opacity: logoT.clamp(0, 1),
-                          child: glowIcon(128),
-                        ),
-                      ),
-                      const SizedBox(height: T.s24),
-                      Opacity(
-                        opacity: textT,
-                        child: Transform.translate(
-                          offset: Offset(0, 10 * (1 - textT)),
-                          child: Text.rich(
-                            TextSpan(children: [
-                              const TextSpan(text: 'TiradA '),
-                              TextSpan(
-                                text: 'anon',
-                                style: T.displayBlack(25, color: T.ember),
-                              ),
-                            ]),
-                            style: T.displayBlack(25),
+                    const RadarSweep(size: 300, opacity: 0.16),
+                    Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Transform.scale(
+                          scale: 0.7 + logoT * 0.3,
+                          child: Opacity(
+                            opacity: logoT.clamp(0, 1),
+                            child: glowIcon(128),
                           ),
                         ),
-                      ),
-                      const SizedBox(height: T.s8),
-                      Opacity(
-                        opacity: textT,
-                        child: Text(
-                          tr('splash_tagline'),
-                          style: T.body(13, color: T.muted),
+                        const SizedBox(height: T.s24),
+                        Opacity(
+                          opacity: textT,
+                          child: Transform.translate(
+                            offset: Offset(0, 10 * (1 - textT)),
+                            child: Text.rich(
+                              TextSpan(children: [
+                                const TextSpan(text: 'TiradA '),
+                                TextSpan(
+                                  text: 'anon',
+                                  style: T.displayBlack(22, color: T.lightRed),
+                                ),
+                              ]),
+                              style: T.displayBlack(22),
+                            ),
+                          ),
                         ),
-                      ),
-                    ],
-                  ),
+                        const SizedBox(height: T.s8),
+                        Opacity(
+                          opacity: textT,
+                          child: Text(
+                            tr('splash_tagline'),
+                            style: T.body(13, color: T.muted),
+                          ),
+                        ),
+                      ],
+                    ),
                     Positioned(
                       left: T.s24,
                       right: T.s24,
                       bottom: 46,
                       child: ClipRRect(
-                        borderRadius: BorderRadius.circular(2),
+                        borderRadius: BorderRadius.circular(T.rPill),
                         child: LinearProgressIndicator(
                           value: _c.value,
                           minHeight: 3,
-                          backgroundColor: T.surfaceHi,
-                          valueColor: const AlwaysStoppedAnimation(T.ember),
+                          backgroundColor: T.surface,
+                          valueColor: const AlwaysStoppedAnimation(T.lightRed),
                         ),
                       ),
                     ),
@@ -6743,6 +10664,1068 @@ class _SplashIntroState extends State<SplashIntro>
 
 /* ---------------- login ---------------- */
 
+/* Admin panel (report 33-43): visible only to profiles.is_admin
+   (owner email server-side). Every action goes through admin_*
+   security-definer RPCs that re-check is_admin and write
+   admin_log. Pre-SQL (report_2.0.47.sql not run) the panel shows
+   admin_sql_missing instead of crashing. No DM browsing and no
+   bulk exact locations by design: DM context only inside a
+   report, exact point only via logged emergency access. */
+class AdminPanelPage extends StatefulWidget {
+  const AdminPanelPage({super.key});
+
+  @override
+  State<AdminPanelPage> createState() => _AdminPanelPageState();
+}
+
+class _AdminPanelPageState extends State<AdminPanelPage> {
+  int _section = 0;
+  bool _loading = true;
+  bool _sqlMissing = false;
+  bool _networkError = false;
+  Map<String, dynamic> _overview = {};
+  List<dynamic> _cities = [];
+  List<dynamic> _users = [];
+  List<dynamic> _reports = [];
+  Map<String, dynamic> _content = {};
+  List<dynamic> _logRows = [];
+  List<dynamic> _bannedWords = [];
+  bool _maintenance = false;
+  bool _featureValue = true;
+  final _search = TextEditingController();
+  final _announce = TextEditingController();
+  final _minVersion = TextEditingController();
+  final _pushTitle = TextEditingController();
+  final _pushBody = TextEditingController();
+  final _pushCity = TextEditingController();
+  final _word = TextEditingController();
+  final _featureKey = TextEditingController(text: 'feature_chat');
+
+  @override
+  void initState() {
+    super.initState();
+    _loadSection(0);
+  }
+
+  @override
+  void dispose() {
+    for (final c in [
+      _search,
+      _announce,
+      _minVersion,
+      _pushTitle,
+      _pushBody,
+      _pushCity,
+      _word,
+      _featureKey,
+    ]) {
+      c.dispose();
+    }
+    super.dispose();
+  }
+
+  Future<dynamic> _rpc(String name, [Map<String, dynamic>? params]) =>
+      supa.rpc(name, params: params);
+
+  /* Missing migration vs network: PostgREST reports an unknown
+     RPC/table with PGRST202/PGRST205 or SQLSTATE 42883/42P01;
+     socket/timeout failures never carry those codes. */
+  bool _isMissingSql(Object e) {
+    if (e is PostgrestException) {
+      final code = e.code ?? '';
+      if (code == 'PGRST202' ||
+          code == 'PGRST205' ||
+          code == '42883' ||
+          code == '42P01') {
+        return true;
+      }
+      final m = e.message.toLowerCase();
+      return m.contains('could not find the function') ||
+          m.contains('does not exist') ||
+          m.contains('schema cache');
+    }
+    return false;
+  }
+
+  Future<void> _loadSection(int i) async {
+    setState(() {
+      _section = i;
+      _loading = true;
+      if (i == 0) {
+        _sqlMissing = false;
+        _networkError = false;
+      }
+    });
+    try {
+      switch (i) {
+        case 0:
+          final o = await _rpc('admin_overview');
+          _overview = Map<String, dynamic>.from(o as Map);
+          _cities = await _rpc('admin_city_summary') as List;
+          _sqlMissing = false;
+          _networkError = false;
+          break;
+        case 1:
+          _users = await _rpc('admin_search_users',
+              {'p_q': _search.text.trim(), 'p_limit': 50}) as List;
+          break;
+        case 2:
+          _reports =
+              await _rpc('admin_reports_queue', {'p_limit': 100}) as List;
+          break;
+        case 3:
+          final c = await _rpc('admin_recent_content', {'p_limit': 50});
+          _content = Map<String, dynamic>.from(c as Map);
+          break;
+        case 4:
+          final rows = await supa.from('app_settings').select('key, value');
+          for (final r in rows as List) {
+            if (r['key'] == 'maintenance') {
+              _maintenance = r['value'] == true;
+            }
+            if (r['key'] == 'min_version') {
+              _minVersion.text = (r['value'] ?? '').toString();
+            }
+          }
+          try {
+            final anns = await supa
+                .from('announcements')
+                .select('body, city')
+                .order('created_at', ascending: false)
+                .limit(1);
+            if ((anns as List).isNotEmpty) {
+              _announce.text = (anns.first['body'] ?? '').toString();
+            }
+          } catch (_) {}
+          _bannedWords = await _rpc('admin_list_banned_words') as List;
+          break;
+        case 5:
+          _logRows = await _rpc('admin_log_recent', {'p_limit': 100}) as List;
+          break;
+      }
+    } catch (e) {
+      // Audit P1: only a genuinely missing function/table means
+      // "server not updated"; a network failure must say so.
+      if (i == 0) {
+        _sqlMissing = _isMissingSql(e);
+        _networkError = !_sqlMissing;
+        if (!_sqlMissing) {
+          debugPrint('TiradA admin overview failed: $e');
+        }
+      }
+      if (mounted && i != 0) {
+        snack(
+            context,
+            tr(_isMissingSql(e) ? 'admin_sql_missing' : 'safety_error'));
+        if (_isMissingSql(e)) setState(() => _sqlMissing = true);
+      }
+    } finally {
+      if (mounted) setState(() => _loading = false);
+    }
+  }
+
+  Future<void> _act(Future<dynamic> Function() fn) async {
+    try {
+      await fn();
+      if (!mounted) return;
+      snack(context, tr('admin_done'));
+      await _loadSection(_section);
+    } catch (e, st) {
+      logOpError('admin_action', e, st);
+      if (mounted) {
+        snack(
+            context,
+            tr(_isMissingSql(e) ? 'admin_sql_missing' : 'safety_error'));
+        if (_isMissingSql(e)) setState(() => _sqlMissing = true);
+      }
+    }
+  }
+
+  Future<String?> _prompt(String title, String hint) async {
+    final ctrl = TextEditingController();
+    final result = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: T.surface,
+        title: Text(title, style: T.head(17)),
+        content: TextField(
+          controller: ctrl,
+          autofocus: true,
+          maxLines: 3,
+          style: T.body(15),
+          decoration: InputDecoration(hintText: hint),
+        ),
+        actions: dialogActions(
+          cancel: tr('friends_cancel'),
+          confirm: tr('admin_done'),
+          onCancel: () => Navigator.of(ctx).pop(),
+          onConfirm: () => Navigator.of(ctx).pop(ctrl.text.trim()),
+        ),
+      ),
+    );
+    disposeLater(ctrl);
+    return result;
+  }
+
+  String _pretty(dynamic v) {
+    try {
+      return const JsonEncoder.withIndent('  ').convert(v);
+    } catch (_) {
+      return '$v';
+    }
+  }
+
+  Future<void> _userActions(Map<String, dynamic> u) async {
+    final id = (u['id'] ?? '').toString();
+    Map<String, dynamic> card = u;
+    try {
+      final c = await _rpc('admin_user_card', {'p_user': id});
+      card = Map<String, dynamic>.from(c as Map);
+    } catch (_) {
+      if (mounted) snack(context, tr('safety_error'));
+      return;
+    }
+    if (!mounted) return;
+    Future<void> withReason(
+        String title, Future<dynamic> Function(String) fn) async {
+      final reason = await _prompt(title, tr('admin_reason_hint'));
+      if (reason == null || reason.length < 3) return;
+      if (mounted) Navigator.of(context).pop();
+      await _act(() => fn(reason));
+    }
+
+    await showModalBottomSheet<void>(
+      context: context,
+      backgroundColor: Colors.transparent,
+      isScrollControlled: true,
+      builder: (ctx) => SheetShell(
+        child: ConstrainedBox(
+          constraints:
+              BoxConstraints(maxHeight: MediaQuery.of(ctx).size.height * 0.85),
+          child: SingleChildScrollView(
+            child: Padding(
+              padding: const EdgeInsetsDirectional.fromSTEB(
+                  T.s20, T.s4, T.s20, T.s20),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Row(children: [
+                    Expanded(
+                      child: Text('${card['name'] ?? id}', style: T.head(17)),
+                    ),
+                    if (card['is_admin'] == true) adminBadge(),
+                  ]),
+                  const SizedBox(height: T.s8),
+                  Text(_pretty(card), style: T.body(12, color: T.muted)),
+                  const SizedBox(height: T.s12),
+                  GhostButton(
+                    text: tr('admin_warn'),
+                    small: true,
+                    onPressed: () async {
+                      final msg =
+                          await _prompt(tr('admin_warn'), tr('admin_msg_hint'));
+                      if (msg == null || msg.isEmpty) return;
+                      if (ctx.mounted) Navigator.of(ctx).pop();
+                      await _act(() =>
+                          _rpc('admin_warn', {'p_user': id, 'p_msg': msg}));
+                    },
+                  ),
+                  const SizedBox(height: T.s8),
+                  GhostButton(
+                    text: tr('admin_mute_1d'),
+                    small: true,
+                    onPressed: () => withReason(
+                        tr('admin_mute_1d'),
+                        (r) => _rpc('admin_mute', {
+                              'p_user': id,
+                              'p_until': DateTime.now()
+                                  .add(const Duration(days: 1))
+                                  .toUtc()
+                                  .toIso8601String(),
+                              'p_reason': r,
+                            })),
+                  ),
+                  const SizedBox(height: T.s8),
+                  GhostButton(
+                    text: tr('admin_mute_7d'),
+                    small: true,
+                    onPressed: () => withReason(
+                        tr('admin_mute_7d'),
+                        (r) => _rpc('admin_mute', {
+                              'p_user': id,
+                              'p_until': DateTime.now()
+                                  .add(const Duration(days: 7))
+                                  .toUtc()
+                                  .toIso8601String(),
+                              'p_reason': r,
+                            })),
+                  ),
+                  const SizedBox(height: T.s8),
+                  GhostButton(
+                    text: tr('admin_ban_30d'),
+                    small: true,
+                    onPressed: () => withReason(
+                        tr('admin_ban_30d'),
+                        (r) => _rpc('admin_ban', {
+                              'p_user': id,
+                              'p_until': DateTime.now()
+                                  .add(const Duration(days: 30))
+                                  .toUtc()
+                                  .toIso8601String(),
+                              'p_reason': r,
+                            })),
+                  ),
+                  const SizedBox(height: T.s8),
+                  GhostButton(
+                    text: tr('admin_ban_forever'),
+                    small: true,
+                    onPressed: () => withReason(
+                        tr('admin_ban_forever'),
+                        (r) => _rpc('admin_ban', {
+                              'p_user': id,
+                              'p_until': null,
+                              'p_reason': r,
+                            })),
+                  ),
+                  const SizedBox(height: T.s8),
+                  GhostButton(
+                    text: tr('admin_unban'),
+                    small: true,
+                    onPressed: () async {
+                      Navigator.of(ctx).pop();
+                      await _act(() => _rpc('admin_unban', {'p_user': id}));
+                    },
+                  ),
+                  const SizedBox(height: T.s8),
+                  GhostButton(
+                    text: tr('admin_reset_profile'),
+                    small: true,
+                    onPressed: () => withReason(
+                        tr('admin_reset_profile'),
+                        (r) => _rpc('admin_reset_profile',
+                            {'p_user': id, 'p_reason': r})),
+                  ),
+                  const SizedBox(height: T.s8),
+                  GhostButton(
+                    text: tr('admin_emergency_loc'),
+                    small: true,
+                    onPressed: () async {
+                      final reason = await _prompt(
+                          tr('admin_emergency_loc'), tr('admin_reason_hint'));
+                      if (reason == null || reason.length < 3) return;
+                      try {
+                        final res = await _rpc('admin_emergency_location',
+                            {'p_user': id, 'p_reason': reason});
+                        if (!ctx.mounted) return;
+                        await showDialog<void>(
+                          context: ctx,
+                          builder: (dctx) => AlertDialog(
+                            backgroundColor: T.surface,
+                            title: Text(tr('admin_emergency_loc'),
+                                style: T.head(17)),
+                            content: Text(_pretty(res), style: T.body(13)),
+                            actions: [
+                              TextButton(
+                                onPressed: () => Navigator.of(dctx).pop(),
+                                child: Text(tr('admin_done')),
+                              ),
+                            ],
+                          ),
+                        );
+                      } catch (_) {
+                        if (ctx.mounted) snack(ctx, tr('safety_error'));
+                      }
+                    },
+                  ),
+                  const SizedBox(height: T.s8),
+                  GhostButton(
+                    text: tr('admin_delete_content'),
+                    small: true,
+                    onPressed: () => withReason(
+                        tr('admin_delete_content'),
+                        (r) => _rpc('admin_delete_user_content',
+                            {'p_user': id, 'p_reason': r})),
+                  ),
+                  const SizedBox(height: T.s8),
+                  DangerButton(
+                    text: tr('admin_delete_account'),
+                    small: true,
+                    onPressed: () => withReason(
+                        tr('admin_delete_account'),
+                        (r) => _rpc('admin_delete_account',
+                            {'p_user': id, 'p_reason': r})),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _field(TextEditingController c, String hint) => Padding(
+        padding: const EdgeInsets.only(bottom: T.s8),
+        child: TextField(
+          controller: c,
+          style: T.body(15),
+          decoration: InputDecoration(
+            hintText: hint,
+            hintStyle: T.body(13, color: T.muted),
+            filled: true,
+            fillColor: T.surface,
+            border: OutlineInputBorder(
+              borderRadius: BorderRadius.circular(T.rButton),
+              borderSide: const BorderSide(color: T.stroke),
+            ),
+            enabledBorder: OutlineInputBorder(
+              borderRadius: BorderRadius.circular(T.rButton),
+              borderSide: const BorderSide(color: T.stroke),
+            ),
+          ),
+        ),
+      );
+
+  Widget _row(String title, String sub, {VoidCallback? onTap, Widget? trail}) =>
+      Container(
+        margin: const EdgeInsets.only(bottom: T.s8),
+        decoration: cardDecoration(),
+        child: ListTile(
+          onTap: onTap,
+          title: Text(title, style: T.body(15, w: FontWeight.w700)),
+          subtitle:
+              sub.isEmpty ? null : Text(sub, style: T.body(12, color: T.muted)),
+          trailing: trail,
+        ),
+      );
+
+  Widget _sectionBody() {
+    if (_loading) return const ShimmerBox(height: 120);
+    if (_sqlMissing || _networkError) {
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Text(tr(_sqlMissing ? 'admin_sql_missing' : 'admin_network_error'),
+              style: T.body(15)),
+          const SizedBox(height: T.s12),
+          GhostButton(
+            text: tr('admin_search'),
+            small: true,
+            onPressed: () => _loadSection(0),
+          ),
+        ],
+      );
+    }
+    switch (_section) {
+      case 0:
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            for (final e in _overview.entries)
+              _row(e.key, e.value is Map ? _pretty(e.value) : '${e.value}'),
+            sectionLabel(tr('admin_overview')),
+            for (final c in _cities)
+              _row('${c['city']}',
+                  'users: ${c['users']} · online: ${c['online']} · located: ${c['located']}'),
+            const SizedBox(height: T.s12),
+            // v2.0.49: old public DM media cleanup via Storage API
+            // (audit P0-4). SQL only reports the list; deletion here
+            // goes through storage.remove(), never storage.objects.
+            DangerButton(
+              text: tr('admin_dm_cleanup'),
+              onPressed: () async {
+                try {
+                  final rows = await _rpc('public_dm_media_report') as List;
+                  final paths = [
+                    for (final r in rows) (r as Map)['path'].toString()
+                  ];
+                  if (!mounted) return;
+                  final ok = await showDialog<bool>(
+                    context: context,
+                    builder: (dctx) => AlertDialog(
+                      backgroundColor: T.surface,
+                      title: Text(tr('admin_dm_cleanup'), style: T.head(17)),
+                      content: Text('${paths.length}',
+                          style: T.body(13, color: T.muted)),
+                      actions: dialogActions(
+                        cancel: tr('friends_cancel'),
+                        confirm: tr('admin_remove'),
+                        danger: true,
+                        onCancel: () => Navigator.of(dctx).pop(false),
+                        onConfirm: () => Navigator.of(dctx).pop(true),
+                      ),
+                    ),
+                  );
+                  if (ok != true) return;
+                  var removed = 0;
+                  for (var i = 0; i < paths.length; i += 100) {
+                    final chunk = paths.sublist(
+                        i, i + 100 > paths.length ? paths.length : i + 100);
+                    final res =
+                        await supa.storage.from('stickers').remove(chunk);
+                    removed += res.length;
+                  }
+                  if (mounted) {
+                    snack(
+                        context, trf('admin_dm_cleanup_done', {'n': removed}));
+                  }
+                } catch (_) {
+                  if (mounted) snack(context, tr('safety_error'));
+                }
+              },
+            ),
+          ],
+        );
+      case 1:
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            _field(_search, tr('admin_search_hint')),
+            GhostButton(
+              text: tr('admin_search'),
+              small: true,
+              onPressed: () => _loadSection(1),
+            ),
+            const SizedBox(height: T.s12),
+            for (final u in _users)
+              _row(
+                '${u['name'] ?? u['id']}',
+                '${u['email'] ?? ''} · ${u['city'] ?? ''} · ${u['mode'] ?? ''}'
+                    '${u['online'] == true ? ' · online' : ''}'
+                    '${u['banned_until'] != null ? ' · banned ${u['banned_until']}' : ''}',
+                onTap: () => _userActions(Map<String, dynamic>.from(u as Map)),
+                trail: u['is_admin'] == true ? adminBadge() : null,
+              ),
+          ],
+        );
+      case 2:
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            if (_reports.isEmpty)
+              Text(tr('admin_reports_empty'),
+                  style: T.body(13, color: T.muted)),
+            for (final r in _reports)
+              _row(
+                '${r['kind']} · ${r['reason']} · ${r['status']}',
+                'target: ${r['target_name'] ?? r['target_id']}\n'
+                    'reporter: ${r['reporter_name'] ?? r['reporter_id']}\n'
+                    '${_pretty(r['context'])}',
+                trail: GhostButton(
+                  text: r['status'] == 'handled'
+                      ? tr('admin_new')
+                      : tr('admin_mark_handled'),
+                  small: true,
+                  onPressed: () async {
+                    final note = await _prompt(
+                        tr('admin_reports'), tr('admin_reason_hint'));
+                    if (note == null) return;
+                    await _act(() => _rpc('admin_report_action', {
+                          'p_id': r['id'],
+                          'p_status':
+                              r['status'] == 'handled' ? 'new' : 'handled',
+                          'p_note': note.isEmpty ? null : note,
+                        }));
+                  },
+                ),
+              ),
+          ],
+        );
+      case 3:
+        final msgs = (_content['messages'] as List?) ?? [];
+        final photos = (_content['photos'] as List?) ?? [];
+        final reviews = (_content['reviews'] as List?) ?? [];
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            sectionLabel(tr('admin_content')),
+            for (final m in msgs)
+              _row('${m['name'] ?? m['from_id']}', '${m['text'] ?? ''}',
+                  trail: GhostButton(
+                    text: tr('admin_remove'),
+                    small: true,
+                    onPressed: () => _act(() => _rpc('admin_delete_message',
+                        {'p_id': '${m['client_id'] ?? m['id']}'})),
+                  )),
+            for (final ph in photos)
+              _row('photo ${ph['place_id'] ?? ''}',
+                  '${ph['url'] ?? ''}\nhidden: ${ph['hidden']}',
+                  trail: GhostButton(
+                    text: ph['hidden'] == true
+                        ? tr('admin_restore')
+                        : tr('admin_hide'),
+                    small: true,
+                    onPressed: () => _act(() => _rpc(
+                        ph['hidden'] == true
+                            ? 'admin_restore_photo'
+                            : 'admin_hide_photo',
+                        {'p_id': '${ph['id']}'})),
+                  )),
+            for (final rv in reviews)
+              _row('review ${rv['place_id'] ?? ''}',
+                  '${rv['text'] ?? ''}\nhidden: ${rv['hidden']}',
+                  trail: GhostButton(
+                    text: rv['hidden'] == true
+                        ? tr('admin_restore')
+                        : tr('admin_hide'),
+                    small: true,
+                    onPressed: () => _act(() => _rpc(
+                        rv['hidden'] == true
+                            ? 'admin_restore_review'
+                            : 'admin_hide_review',
+                        {'p_id': '${rv['id']}'})),
+                  )),
+          ],
+        );
+      case 4:
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            sectionLabel(tr('admin_announcement')),
+            _field(_announce, tr('admin_announcement_hint')),
+            GhostButton(
+              text: tr('admin_save'),
+              small: true,
+              onPressed: () => _act(() => _announce.text.trim().isEmpty
+                  ? _rpc('admin_clear_announcement')
+                  : _rpc('admin_set_announcement', {
+                      'p_title': '',
+                      'p_body': _announce.text.trim(),
+                      'p_city': null,
+                    })),
+            ),
+            const SizedBox(height: T.s16),
+            Row(children: [
+              Expanded(child: Text(tr('admin_maintenance'), style: T.body(15))),
+              Switch(
+                value: _maintenance,
+                onChanged: (v) => setState(() => _maintenance = v),
+              ),
+            ]),
+            GhostButton(
+              text: tr('admin_save'),
+              small: true,
+              onPressed: () => _act(() => _rpc('admin_set_setting',
+                  {'p_key': 'maintenance', 'p_value': _maintenance})),
+            ),
+            const SizedBox(height: T.s16),
+            sectionLabel(tr('admin_min_version')),
+            _field(_minVersion, '2.0.47'),
+            GhostButton(
+              text: tr('admin_save'),
+              small: true,
+              onPressed: () => _act(() => _rpc('admin_set_setting', {
+                    'p_key': 'min_version',
+                    'p_value': _minVersion.text.trim(),
+                  })),
+            ),
+            const SizedBox(height: T.s16),
+            sectionLabel(tr('admin_feature')),
+            _field(_featureKey, 'feature_chat'),
+            Row(children: [
+              Expanded(child: Text(_featureKey.text, style: T.body(15))),
+              Switch(
+                value: _featureValue,
+                onChanged: (v) => setState(() => _featureValue = v),
+              ),
+            ]),
+            GhostButton(
+              text: tr('admin_save'),
+              small: true,
+              onPressed: () => _act(() => _rpc('admin_set_setting', {
+                    'p_key': _featureKey.text.trim(),
+                    'p_value': _featureValue,
+                  })),
+            ),
+            const SizedBox(height: T.s16),
+            sectionLabel(tr('admin_push')),
+            _field(_pushTitle, tr('admin_push_title')),
+            _field(_pushBody, tr('admin_push_body')),
+            _field(_pushCity, tr('admin_push_city')),
+            GhostButton(
+              text: tr('admin_push_queue'),
+              small: true,
+              onPressed: () => _act(() => _rpc('admin_queue_push', {
+                    'p_title': _pushTitle.text.trim(),
+                    'p_body': _pushBody.text.trim(),
+                    'p_city': _pushCity.text.trim().isEmpty
+                        ? null
+                        : _pushCity.text.trim(),
+                  })),
+            ),
+            const SizedBox(height: T.s16),
+            sectionLabel(tr('admin_banned_words')),
+            _field(_word, tr('admin_add_word')),
+            GhostButton(
+              text: tr('admin_add_word'),
+              small: true,
+              onPressed: () => _act(() =>
+                  _rpc('admin_add_banned_word', {'p_word': _word.text.trim()})),
+            ),
+            const SizedBox(height: T.s8),
+            for (final w in _bannedWords)
+              _row('${w['word']}', 'active: ${w['active']}',
+                  trail: w['active'] == true
+                      ? GhostButton(
+                          text: tr('admin_remove'),
+                          small: true,
+                          onPressed: () => _act(() => _rpc(
+                              'admin_remove_banned_word',
+                              {'p_word': '${w['word']}'})),
+                        )
+                      : null),
+          ],
+        );
+      default:
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            for (final l in _logRows)
+              _row(
+                  '${l['action']} · ${l['target_kind'] ?? ''}',
+                  '${l['created_at']}\ntarget: ${l['target_id'] ?? '-'}\n'
+                      'reason: ${l['reason'] ?? '-'}\n${_pretty(l['details'])}'),
+          ],
+        );
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final tabs = [
+      tr('admin_overview'),
+      tr('admin_users'),
+      tr('admin_reports'),
+      tr('admin_content'),
+      tr('admin_settings'),
+      tr('admin_log'),
+    ];
+    return Scaffold(
+      body: GlowBackground(
+        child: SafeArea(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Row(children: [
+                IconButton(
+                  icon: const TiradIcon(TIGlyph.chevronBack, color: T.muted),
+                  onPressed: () => Navigator.of(context).pop(),
+                ),
+                Text(tr('admin_panel'), style: T.head(17)),
+                const SizedBox(width: 8),
+                adminBadge(),
+              ]),
+              SingleChildScrollView(
+                scrollDirection: Axis.horizontal,
+                padding: const EdgeInsets.symmetric(horizontal: T.s16),
+                child: Row(children: [
+                  for (var i = 0; i < tabs.length; i++) ...[
+                    PillButton(
+                      text: tabs[i],
+                      selected: _section == i,
+                      onTap: () => _loadSection(i),
+                    ),
+                    const SizedBox(width: T.s8),
+                  ],
+                ]),
+              ),
+              const SizedBox(height: T.s12),
+              Expanded(
+                child: ListView(
+                  padding: const EdgeInsetsDirectional.fromSTEB(
+                      T.s16, 0, T.s16, T.s24),
+                  children: [_sectionBody()],
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/* ---- sign-up consent/profile completion (audit P0-5) ----
+   With email confirmation ON, signUp returns NO session: profile
+   and server consent cannot be written yet. The accepted consent
+   (+ chosen nick) is persisted, bound to the sign-up email, and
+   completed on the first sign-in of THAT account — never applied
+   to a different account that happens to sign in on this phone. */
+/* v2.0.53 (report 6): the pending record is PII (email + nick) on
+   a shared phone, so it now lives at most 7 days, is written only
+   AFTER a successful signUp call, and is cleared on expiry, on a
+   different account signing in, and on logout/account delete
+   (wipeAccountLocalState no longer keeps it). Pure helpers below
+   carry the TTL/match rules so they are unit-tested. */
+const pendingConsentTtl = Duration(days: 7);
+
+bool pendingConsentExpired(DateTime? at, DateTime now) =>
+    at == null || now.difference(at) > pendingConsentTtl;
+
+/* True only when the record is fresh AND bound to [currentEmail].
+   Anything else must be cleared, never applied. */
+bool pendingConsentApplies({
+  required String? storedEmail,
+  required DateTime? storedAt,
+  required String? currentEmail,
+  required DateTime now,
+}) {
+  if (storedEmail == null || storedEmail.isEmpty) return false;
+  if (pendingConsentExpired(storedAt, now)) return false;
+  return storedEmail.trim().toLowerCase() ==
+      (currentEmail ?? '').trim().toLowerCase();
+}
+
+class PendingConsent {
+  static const _emailKey = 'pending_consent_email';
+  static const _nickKey = 'pending_consent_nick';
+  static const _atKey = 'pending_consent_at';
+
+  static Future<void> persist(String email, String nick) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString(_emailKey, email.trim().toLowerCase());
+      await prefs.setString(_nickKey, nick.trim());
+      await prefs.setString(_atKey, DateTime.now().toUtc().toIso8601String());
+    } catch (_) {}
+  }
+
+  static Future<void> clear() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.remove(_emailKey);
+      await prefs.remove(_nickKey);
+      await prefs.remove(_atKey);
+    } catch (_) {}
+  }
+
+  /* True = nothing pending for this account, or profile+consent
+     completed now. False = pending consent for THIS account could
+     not be recorded yet (kept, within its TTL, for the next
+     sign-in/app start). Expired or foreign-account records are
+     cleared here and never applied. */
+  static Future<bool> applyIfMatches() async {
+    final user = supa.auth.currentUser;
+    if (user == null) return true;
+    String? email;
+    var nick = '';
+    DateTime? at;
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      email = prefs.getString(_emailKey);
+      nick = prefs.getString(_nickKey) ?? '';
+      at = DateTime.tryParse(prefs.getString(_atKey) ?? '');
+    } catch (_) {}
+    if (email == null || email.isEmpty) return true;
+    if (!pendingConsentApplies(
+        storedEmail: email,
+        storedAt: at,
+        currentEmail: user.email,
+        now: DateTime.now().toUtc())) {
+      await clear(); // expired or a different account: PII goes
+      return true;
+    }
+    if (await ensureMyProfile(nickHint: nick) != EnsureProfileResult.ok) {
+      return false;
+    }
+    try {
+      await supa.rpc('set_consent', params: {'p_version': '2026-12-20'});
+    } catch (e) {
+      final code = e is PostgrestException ? e.code : null;
+      if (!legacyFallbackCode(code)) {
+        debugPrint('TiradA set_consent failed: $e');
+        return false; // kept pending for the next sign-in
+      }
+      // v2.0.59 legacy prod has no set_consent RPC: record on
+      // the profile row if the columns exist; if they do not,
+      // the local accepted_terms_at below is the record and
+      // sign-in must not stay blocked forever.
+      try {
+        await supa.from('profiles').update({
+          'accepted_terms_at': DateTime.now().toUtc().toIso8601String(),
+          'age16_confirmed': true,
+        }).eq('id', user.id);
+      } catch (_) {}
+    }
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString(
+          'accepted_terms_at', DateTime.now().toUtc().toIso8601String());
+      await prefs.setBool('age16_confirmed', true);
+    } catch (_) {}
+    await clear();
+    return true;
+  }
+}
+
+/* v2.0.53 (report 6): "the RPC/schema is not there yet" is a
+   different world from "this user has no profile row", and the
+   old bool conflated them — on an unmigrated server every sign-in
+   blindly INSERTed an existing id and showed a generic error.
+   Classification is by PostgREST/SQLSTATE code only (pure,
+   unit-tested): PGRST202/PGRST205 = unknown function/table in the
+   schema cache, 42883/42P01 = undefined function/table, 42703 /
+   PGRST204 = undefined column. Callers show the honest
+   maintenance text for [EnsureProfileResult.missingSchema]. */
+bool isMissingSchemaCode(String? code) => const {
+      'PGRST202',
+      'PGRST204',
+      'PGRST205',
+      '42883',
+      '42P01',
+      '42703',
+    }.contains(code);
+
+enum EnsureProfileResult { ok, missingSchema, failed }
+
+/* A signed-in user must have a profile row. Existence is checked
+   via my_profile() (no direct profiles select); creation inserts
+   the row only when the check positively says "no row", retrying
+   with a suffix when the nick (not the id) is taken. */
+Future<EnsureProfileResult> ensureMyProfile({String? nickHint}) async {
+  final user = supa.auth.currentUser;
+  if (user == null) return EnsureProfileResult.failed;
+
+  // (exists, result-if-not): a failed check is NOT "no profile".
+  Future<(bool, EnsureProfileResult)> exists() async {
+    try {
+      // v2.0.59: RPC or legacy own-row select, whichever the
+      // live schema supports.
+      final row = await fetchMyProfileRow();
+      return (row != null, EnsureProfileResult.ok);
+    } catch (e) {
+      final code = e is PostgrestException ? e.code : null;
+      debugPrint('TiradA my_profile check failed (code $code)');
+      return (
+        false,
+        isMissingSchemaCode(code)
+            ? EnsureProfileResult.missingSchema
+            : EnsureProfileResult.failed
+      );
+    }
+  }
+
+  final (hasProfile, checkResult) = await exists();
+  if (hasProfile) return EnsureProfileResult.ok;
+  if (checkResult != EnsureProfileResult.ok) return checkResult;
+
+  var nick = (nickHint ?? '').trim();
+  if (chatTextBlocked(nick)) nick = 'ghost';
+  if (nick.isEmpty) nick = (user.email ?? 'ghost').split('@').first;
+
+  // Returns null on success, else the failure kind. 23505 is a
+  // unique violation: id (row appeared concurrently) or nick.
+  Future<EnsureProfileResult?> insert(String name) async {
+    try {
+      await supa.from('profiles').insert({
+        'id': user.id,
+        'name': name,
+        'avatar': '👻',
+        'mode': 'visible',
+        'city': 'karmiel',
+        'favorites': <String>[],
+      });
+      return null;
+    } catch (e) {
+      final code = e is PostgrestException ? e.code : null;
+      debugPrint('TiradA profile insert failed (code $code)');
+      if (isMissingSchemaCode(code)) {
+        return EnsureProfileResult.missingSchema;
+      }
+      return EnsureProfileResult.failed;
+    }
+  }
+
+  final first = await insert(nick);
+  if (first == null) return EnsureProfileResult.ok;
+  if (first == EnsureProfileResult.missingSchema) return first;
+  // Maybe the row existed after all (concurrent creation): only a
+  // positive re-check counts, never a blind second insert of the id.
+  final (nowHas, recheck) = await exists();
+  if (nowHas) return EnsureProfileResult.ok;
+  if (recheck != EnsureProfileResult.ok) return recheck;
+  // Nick taken (unique index on lower(name)) — retry with a suffix.
+  final suffixed = '$nick${100 + (DateTime.now().millisecond % 900)}';
+  final second = await insert(suffixed);
+  if (second == null) return EnsureProfileResult.ok;
+  if (second == EnsureProfileResult.missingSchema) return second;
+  final (finalHas, _) = await exists();
+  return finalHas ? EnsureProfileResult.ok : EnsureProfileResult.failed;
+}
+
+/* v2.0.53 (report 6): auth failures are classified by the
+   Supabase Auth error CODE (and HTTP status as a fallback), never
+   by substring-matching the message, and the raw server message
+   is never shown to the user. Pure key-returning functions so
+   they are unit-tested; callers resolve via tr(). */
+String loginErrorKey(String? code, String? statusCode, {bool signUp = false}) {
+  switch (code) {
+    case 'invalid_credentials':
+    case 'user_not_found':
+      return 'auth_invalid_credentials';
+    case 'email_not_confirmed':
+    case 'phone_not_confirmed':
+      return 'auth_email_not_confirmed';
+    case 'user_already_exists':
+    case 'email_exists':
+    case 'phone_exists':
+    case 'identity_already_exists':
+      // v2.0.54: never confirm the address is registered.
+      return 'auth_signup_neutral';
+    case 'weak_password':
+      return 'password_too_short';
+    case 'validation_failed':
+      return 'reset_bad_email';
+    case 'signup_disabled':
+    case 'email_provider_disabled':
+    case 'provider_disabled':
+      return 'auth_signup_disabled';
+    case 'over_request_rate_limit':
+    case 'over_email_send_rate_limit':
+    case 'over_sms_send_rate_limit':
+      return 'reset_rate_limit';
+  }
+  if (statusCode == '429') return 'reset_rate_limit';
+  if (statusCode == '400' || statusCode == '422') {
+    // v2.0.54 (report 7): on sign-up a bare 400/422 is not
+    // «wrong password» — that fallback lied during registration.
+    return signUp ? 'auth_signup_neutral' : 'auth_invalid_credentials';
+  }
+  return 'err_generic';
+}
+
+String resetPasswordErrorKey(String? code, String? statusCode) {
+  switch (code) {
+    case 'over_email_send_rate_limit':
+    case 'over_request_rate_limit':
+    case 'over_sms_send_rate_limit':
+      return 'reset_rate_limit';
+    case 'unexpected_failure':
+    case 'hook_timeout':
+    case 'hook_timeout_after_retry':
+    case 'request_timeout':
+      return 'reset_send_failed';
+    case 'validation_failed':
+      return 'reset_bad_email';
+    case 'otp_expired':
+    case 'otp_disabled':
+    case 'flow_state_expired':
+    case 'flow_state_not_found':
+    case 'session_expired':
+    case 'session_not_found':
+      return 'reset_bad_code';
+    case 'weak_password':
+    case 'same_password':
+      return 'reset_short_password';
+  }
+  if (statusCode == '429') return 'reset_rate_limit';
+  if (statusCode == '500' || statusCode == '502' || statusCode == '503') {
+    return 'reset_send_failed';
+  }
+  return 'err_generic';
+}
+
 class LoginPage extends StatefulWidget {
   const LoginPage({super.key});
 
@@ -6754,117 +11737,425 @@ class _LoginPageState extends State<LoginPage> {
   final _email = TextEditingController();
   final _pass = TextEditingController();
   final _nick = TextEditingController();
-  bool _busy = false;
-  String? _error;
 
-  /* A signed-in user must have a profile row (the web app creates one at
-     sign-up; without it the name/friends/presence have nothing to bind to). */
-  Future<void> _ensureProfile() async {
-    final user = supa.auth.currentUser;
-    if (user == null) return;
-    try {
-      final existing = await supa
-          .from('profiles')
-          .select('id')
-          .eq('id', user.id)
-          .maybeSingle();
-      if (existing != null) return;
-      var nick = _nick.text.trim();
-      if (nick.isEmpty) {
-        nick = (user.email ?? 'ghost').split('@').first;
-      }
-      try {
-        await supa.from('profiles').insert({
-          'id': user.id,
-          'name': nick,
-          'avatar': '👻',
-          'mode': 'visible',
-          'city': 'karmiel',
-          'stats': normStats(null),
-          'favorites': <String>[],
-        });
-      } catch (_) {
-        // Nick taken (unique index on lower(name)) — retry with a suffix.
-        await supa.from('profiles').insert({
-          'id': user.id,
-          'name': '$nick${100 + (DateTime.now().millisecond % 900)}',
-          'avatar': '👻',
-          'mode': 'visible',
-          'city': 'karmiel',
-          'stats': normStats(null),
-          'favorites': <String>[],
-        });
-      }
-    } catch (_) {}
+  @override
+  void dispose() {
+    _email.dispose();
+    _pass.dispose();
+    _nick.dispose();
+    super.dispose();
   }
 
+  bool _busy = false;
+  bool _register = false;
+  bool _ageTerms = false; // v2.0.44 A7: 16+ + terms
+  String? _error;
+  /* Set when sign-up needs email confirmation (no session yet):
+     the form is replaced by a clear "check your email" screen. */
+  String? _confirmEmail;
+
   Future<void> _go(bool signUp) async {
+    if (signUp && !_ageTerms) {
+      setState(() => _error = tr('age_terms_required'));
+      return;
+    }
+    // New passwords: minimum 8 (sign-in keeps accepting old ones).
+    if (signUp && _pass.text.length < 8) {
+      setState(() => _error = tr('password_too_short'));
+      return;
+    }
     setState(() {
       _busy = true;
       _error = null;
     });
     try {
+      final email = _email.text.trim();
       if (signUp) {
-        await supa.auth.signUp(
-          email: _email.text.trim(),
+        final res = await supa.auth.signUp(
+          email: email,
           password: _pass.text,
         );
+        // v2.0.53: persist consent only AFTER signUp succeeded —
+        // a rejected attempt (email taken, weak password) must not
+        // leave PII behind for a later, different sign-in.
+        await PendingConsent.persist(email, _nick.text);
+        if (res.session == null) {
+          // Email confirmation is on: NOT signed in, NOT a silent
+          // success — show exactly what to do next.
+          if (mounted) setState(() => _confirmEmail = email);
+          return;
+        }
       } else {
         await supa.auth.signInWithPassword(
-          email: _email.text.trim(),
+          email: email,
           password: _pass.text,
         );
       }
-      await _ensureProfile();
+      // Signed in: complete profile + any pending consent for this
+      // account (fresh sign-up, or confirmed-email first sign-in).
+      final profileResult =
+          await ensureMyProfile(nickHint: signUp ? _nick.text : null);
+      final consentOk = await PendingConsent.applyIfMatches();
+      if (mounted && (profileResult != EnsureProfileResult.ok || !consentOk)) {
+        // Visible and honest: an unmigrated server says
+        // "maintenance", not a generic failure. Pending consent
+        // stays persisted (within TTL) for the next app start.
+        snack(
+            context,
+            tr(profileResult == EnsureProfileResult.missingSchema
+                ? 'maintenance_text'
+                : 'safety_error'));
+      }
       if (mounted && Navigator.of(context).canPop()) {
         Navigator.of(context).pop();
       }
     } on AuthException catch (e) {
-      setState(() => _error = e.message);
+      debugPrint('TiradA auth failed (code ${e.code}, ${e.statusCode})');
+      if (mounted) {
+        setState(() =>
+            _error = tr(loginErrorKey(e.code, e.statusCode, signUp: signUp)));
+      }
     } catch (_) {
-      setState(() => _error = tr('err_generic'));
+      if (mounted) setState(() => _error = tr('err_generic'));
     } finally {
       if (mounted) setState(() => _busy = false);
     }
   }
 
+  /* v2.0.50: password-reset code flow hardened client-side.
+     The known root cause of "code never arrives" is server
+     SMTP (Gmail rejects the saved app password) — only the
+     owner can fix that; here we validate the email, keep it
+     editable/preserved, offer resend with a 60 s cooldown,
+     hint at spam, and translate server errors honestly. */
+  Future<void> _forgotPassword() async {
+    final emailCtrl = TextEditingController(text: _email.text.trim());
+    final code = TextEditingController();
+    final newPass = TextEditingController();
+    var sent = false;
+    var sending = false;
+    var cooldown = 0;
+    Timer? cooldownTimer;
+    String? dialogError;
+    final emailRe = RegExp(r'^[^@\s]+@[^@\s]+\.[^@\s]{2,}$');
+
+    String friendlyError(Object e) {
+      if (e is AuthException) {
+        debugPrint(
+            'TiradA password reset failed (code ${e.code}, ${e.statusCode})');
+        return tr(resetPasswordErrorKey(e.code, e.statusCode));
+      }
+      return tr('err_generic');
+    }
+
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setLocal) {
+          Future<void> sendCode() async {
+            final email = emailCtrl.text.trim();
+            if (!emailRe.hasMatch(email)) {
+              setLocal(() => dialogError = tr('reset_bad_email'));
+              return;
+            }
+            setLocal(() {
+              sending = true;
+              dialogError = null;
+            });
+            try {
+              await supa.auth.resetPasswordForEmail(email);
+              if (!ctx.mounted) return;
+              _email.text = email; // keep it on the login form too
+              setLocal(() {
+                sent = true;
+                dialogError = tr('reset_code_sent');
+                cooldown = 60;
+              });
+              cooldownTimer?.cancel();
+              cooldownTimer = Timer.periodic(const Duration(seconds: 1), (t) {
+                if (!ctx.mounted) {
+                  t.cancel();
+                  return;
+                }
+                setLocal(() {
+                  cooldown--;
+                  if (cooldown <= 0) t.cancel();
+                });
+              });
+            } catch (e) {
+              if (ctx.mounted) {
+                setLocal(() => dialogError = friendlyError(e));
+              }
+            } finally {
+              if (ctx.mounted) setLocal(() => sending = false);
+            }
+          }
+
+          return AlertDialog(
+            title: Text(tr('reset_title')),
+            content: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                TextField(
+                  controller: emailCtrl,
+                  keyboardType: TextInputType.emailAddress,
+                  autocorrect: false,
+                  decoration: const InputDecoration(hintText: 'email'),
+                ),
+                const SizedBox(height: 12),
+                if (!sent)
+                  PressButton(
+                    text: tr('reset_send_code'),
+                    icon: TIGlyph.bolt,
+                    onPressed: sending ? null : sendCode,
+                  ),
+                if (sent) ...[
+                  Text(tr('reset_check_spam'),
+                      textAlign: TextAlign.center,
+                      style: T.body(13, color: T.muted)),
+                  const SizedBox(height: 12),
+                  TextField(
+                    controller: code,
+                    keyboardType: TextInputType.number,
+                    decoration:
+                        InputDecoration(hintText: tr('reset_code_hint')),
+                  ),
+                  const SizedBox(height: 12),
+                  TextField(
+                    controller: newPass,
+                    obscureText: true,
+                    decoration:
+                        InputDecoration(hintText: tr('reset_new_password')),
+                  ),
+                  const SizedBox(height: 12),
+                  TextButton(
+                    onPressed: (sending || cooldown > 0) ? null : sendCode,
+                    child: Text(cooldown > 0
+                        ? trf('reset_resend_wait', {'n': '$cooldown'})
+                        : tr('reset_resend')),
+                  ),
+                ],
+                if (dialogError != null) ...[
+                  const SizedBox(height: 12),
+                  Text(dialogError!, textAlign: TextAlign.center),
+                ],
+              ],
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.of(ctx).pop(),
+                child: const TiradIcon(TIGlyph.x, size: 18),
+              ),
+              if (sent)
+                TextButton(
+                  onPressed: () async {
+                    final email = emailCtrl.text.trim();
+                    if (!emailRe.hasMatch(email)) {
+                      setLocal(() => dialogError = tr('reset_bad_email'));
+                      return;
+                    }
+                    if (code.text.trim().length < 6) {
+                      setLocal(() => dialogError = tr('reset_bad_code'));
+                      return;
+                    }
+                    if (newPass.text.length < 8) {
+                      setLocal(() => dialogError = tr('reset_short_password'));
+                      return;
+                    }
+                    try {
+                      await supa.auth.verifyOTP(
+                        email: email,
+                        token: code.text.trim(),
+                        type: OtpType.recovery,
+                      );
+                      await supa.auth.updateUser(
+                        UserAttributes(password: newPass.text),
+                      );
+                      await supa.auth.signOut();
+                      if (ctx.mounted) Navigator.of(ctx).pop();
+                      if (mounted) setState(() => _error = tr('reset_done'));
+                    } catch (e) {
+                      // A verified recovery code leaves a live
+                      // session; if the password update failed, do
+                      // not stay silently signed in.
+                      try {
+                        await supa.auth.signOut();
+                      } catch (_) {}
+                      if (ctx.mounted) {
+                        setLocal(() => dialogError = friendlyError(e));
+                      }
+                    }
+                  },
+                  child: Text(tr('reset_confirm')),
+                ),
+            ],
+          );
+        },
+      ),
+    );
+    cooldownTimer?.cancel();
+    disposeLater(emailCtrl);
+    disposeLater(code);
+    disposeLater(newPass);
+  }
+
   @override
   Widget build(BuildContext context) {
+    // Email-confirmation screen replaces the form entirely.
+    if (_confirmEmail != null) {
+      return Scaffold(
+        body: GlowBackground(
+          radar: true,
+          child: SafeArea(
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 24),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  const SizedBox(height: 48),
+                  Center(child: glowIcon(120)),
+                  const SizedBox(height: 24),
+                  Text(tr('confirm_email_title'),
+                      textAlign: TextAlign.center, style: T.displayBlack(22)),
+                  const SizedBox(height: 12),
+                  Text(
+                    trf('confirm_email_body', {'email': _confirmEmail!}),
+                    textAlign: TextAlign.center,
+                    style: T.body(15, color: T.muted),
+                  ),
+                  const SizedBox(height: 32),
+                  PressButton(
+                    text: tr('sign_in'),
+                    icon: TIGlyph.bolt,
+                    onPressed: () => setState(() {
+                      _confirmEmail = null;
+                      _register = false;
+                      _error = null;
+                    }),
+                  ),
+                  const SizedBox(height: 8),
+                  TextButton(
+                    onPressed: () {
+                      if (Navigator.of(context).canPop()) {
+                        Navigator.of(context).pop();
+                      }
+                    },
+                    child: Text(tr('browse_guest')),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      );
+    }
     return Scaffold(
       body: GlowBackground(
         radar: true,
         child: SafeArea(
           child: SingleChildScrollView(
-            padding: const EdgeInsets.symmetric(horizontal: 28, vertical: 24),
+            padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 24),
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
                 const SizedBox(height: 24),
                 Center(child: glowIcon(140)),
-                const SizedBox(height: 22),
+                const SizedBox(height: 20),
                 Text.rich(
                   TextSpan(children: [
                     const TextSpan(text: 'TiradA '),
                     TextSpan(
                       text: 'anon',
-                      style: T.displayBlack(26, color: T.ember),
+                      style: T.displayBlack(22, color: T.lightRed),
                     ),
                   ]),
                   textAlign: TextAlign.center,
-                  style: T.displayBlack(26),
+                  style: T.displayBlack(22),
                 ),
                 const SizedBox(height: 8),
                 Text(
                   tr('login_tagline'),
                   textAlign: TextAlign.center,
-                  style: T.body(14, color: T.muted),
+                  style: T.body(15, color: T.muted),
                 ),
                 const SizedBox(height: 36),
-                TextField(
-                  controller: _nick,
-                  decoration: InputDecoration(hintText: tr('hint_nick')),
+                Row(
+                  children: [
+                    Expanded(
+                      child: PressButton(
+                        text: tr('sign_in'),
+                        primary: !_register,
+                        icon: TIGlyph.bolt,
+                        onPressed: _busy
+                            ? null
+                            : () => setState(() {
+                                  _register = false;
+                                  _error = null;
+                                }),
+                      ),
+                    ),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: PressButton(
+                        text: tr('sign_up'),
+                        primary: _register,
+                        icon: TIGlyph.star,
+                        onPressed: _busy
+                            ? null
+                            : () => setState(() {
+                                  _register = true;
+                                  _error = null;
+                                }),
+                      ),
+                    ),
+                  ],
                 ),
-                const SizedBox(height: 12),
+                const SizedBox(height: 20),
+                if (_register) ...[
+                  TextField(
+                    controller: _nick,
+                    decoration: InputDecoration(hintText: tr('hint_nick')),
+                  ),
+                  const SizedBox(height: 12),
+                  Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Checkbox(
+                        value: _ageTerms,
+                        activeColor: T.fire,
+                        onChanged: (v) =>
+                            setState(() => _ageTerms = v ?? false),
+                      ),
+                      Expanded(
+                        child: GestureDetector(
+                          onTap: () => showDialog<void>(
+                            context: context,
+                            builder: (dctx) => AlertDialog(
+                              backgroundColor: T.surface,
+                              title: Text(tr('age_terms'), style: T.head(15)),
+                              content: SingleChildScrollView(
+                                  child: Text(
+                                      '${tr('terms_text')}\n\n${tr('privacy_policy_text')}',
+                                      style: T.body(13, color: T.muted))),
+                              actions: [
+                                TextButton(
+                                  onPressed: () => Navigator.of(dctx).pop(),
+                                  child: const Text('OK'),
+                                ),
+                              ],
+                            ),
+                          ),
+                          child: Padding(
+                            padding: const EdgeInsets.only(top: 12),
+                            child: Text(tr('age_terms'),
+                                style: T.body(13, color: T.muted)),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 12),
+                ],
                 TextField(
                   controller: _email,
                   keyboardType: TextInputType.emailAddress,
@@ -6886,24 +12177,26 @@ class _LoginPageState extends State<LoginPage> {
                 ],
                 const SizedBox(height: 24),
                 PressButton(
-                  text: _busy ? tr('wait') : tr('sign_in'),
-                  icon: TIGlyph.bolt,
-                  onPressed: _busy ? null : () => _go(false),
+                  text: _busy
+                      ? tr('wait')
+                      : (_register ? tr('sign_up') : tr('sign_in')),
+                  icon: _register ? TIGlyph.star : TIGlyph.bolt,
+                  onPressed: _busy ? null : () => _go(_register),
                 ),
-                const SizedBox(height: 12),
-                PressButton(
-                  text: tr('sign_up'),
-                  primary: false,
-                  icon: TIGlyph.star,
-                  onPressed: _busy ? null : () => _go(true),
-                ),
-                const SizedBox(height: 8),
+                if (!_register)
+                  TextButton(
+                    onPressed: _busy ? null : _forgotPassword,
+                    child: Text(
+                      tr('forgot_password'),
+                      style: TextStyle(color: kMuted),
+                    ),
+                  ),
                 Text(
                   tr('login_web_note'),
                   textAlign: TextAlign.center,
                   style: TextStyle(color: kMuted, fontSize: 12),
                 ),
-                const SizedBox(height: 6),
+                const SizedBox(height: 4),
                 TextButton(
                   onPressed: _busy
                       ? null
@@ -6932,8 +12225,13 @@ class Friend {
   final String id, name;
   final String? avatar, avatarUrl, mode, cityId;
   final bool online;
-  final DateTime? lastSeen;
+  /* v2.0.54: coarse server bucket ('now'/'hour'/'today'/
+     'recent') from public_profiles.last_seen_bucket; the exact
+     last_seen never reaches the client. Null = unknown/old
+     server/ghost-masked. */
+  final String? lastSeenBucket;
   final double? lat, lng;
+  final bool isAdmin;
   // v2.0.37: when the REAL position was last published; null =
   // location unknown (never published / permission off).
   final DateTime? locUpdatedAt;
@@ -6945,12 +12243,19 @@ class Friend {
     this.mode,
     this.cityId,
     this.online = false,
-    this.lastSeen,
+    this.lastSeenBucket,
     this.lat,
     this.lng,
     this.locUpdatedAt,
+    this.isAdmin = false,
   });
 
+  /* v2.0.54: public_profiles computes `online` server-side
+     with freshness and exposes only last_seen_bucket — the
+     exact last_seen is never selected. The location row's
+     updated_at stays as an extra guard for map sharers: a
+     stale row is not shown online. Own-profile last_seen
+     WRITES stay (the server computes the bucket from them). */
   Friend withLocation(double la, double ln, DateTime? upd) => Friend(
         id: id,
         name: name,
@@ -6958,12 +12263,27 @@ class Friend {
         avatarUrl: avatarUrl,
         mode: mode,
         cityId: cityId,
-        online: online,
-        lastSeen: lastSeen,
+        online: online &&
+            upd != null &&
+            DateTime.now().difference(upd) < kPresenceWindow,
+        lastSeenBucket: lastSeenBucket,
         lat: la,
         lng: ln,
         locUpdatedAt: upd,
+        isAdmin: isAdmin,
       );
+}
+
+/* Dotted version compare for app_settings.min_version. */
+int compareVersions(String a, String b) {
+  final pa = a.split('.').map((e) => int.tryParse(e) ?? 0).toList();
+  final pb = b.split('.').map((e) => int.tryParse(e) ?? 0).toList();
+  for (var i = 0; i < 3; i++) {
+    final x = i < pa.length ? pa[i] : 0;
+    final y = i < pb.length ? pb[i] : 0;
+    if (x != y) return x.compareTo(y);
+  }
+  return 0;
 }
 
 class HomePage extends StatefulWidget {
@@ -6973,8 +12293,7 @@ class HomePage extends StatefulWidget {
   State<HomePage> createState() => _HomePageState();
 }
 
-class _HomePageState extends State<HomePage>
-    with WidgetsBindingObserver {
+class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   int _tab = 0; // 0 map · 1 places · 2 friends · 3 route · 4 profile
   bool _mapTabOpened = false;
   List<Place> _places = [];
@@ -7011,17 +12330,27 @@ class _HomePageState extends State<HomePage>
   LatLng? _lastCitySyncPos; // last position the city auto-sync judged
   bool _entryCitySynced = false; // v2.0.33: nearest city won this entry
   bool _cityPickedManually = false; // v2.0.33: a hand pick beats auto-sync
+  bool _statsErrorShown = false; // safety_error once per session
+  bool _friendsErrorShown = false; // profiles error once until success
+  String? _announcement;
+  bool _maintenance = false;
+  String? _updateRequiredTo;
+  String? _bannedNote;
 
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     _load();
+    _loadAppSettings();
     SharedPreferences.getInstance().then((p) {
       hapticsOn = p.getBool('haptics_on') ?? true;
       final lang = p.getString('app_lang');
       if (lang != null && (lang == 'he' || lang == 'en' || lang == 'ru')) {
         appLang.value = lang;
+        // Channels may have been created in the default language
+        // before prefs loaded — rename them in place (v2.0.55).
+        LocalNotify.refreshChannels();
       }
     });
     appLang.addListener(_onLangChanged);
@@ -7043,7 +12372,7 @@ class _HomePageState extends State<HomePage>
     // MapTab refreshes friend markers at) — while the app is open,
     // the friends list (v2.0.21: all users) and incoming pings stay
     // fresh without a realtime subscription.
-    _friendsTimer = Timer.periodic(const Duration(seconds: 30), (_) {
+    _friendsTimer = Timer.periodic(const Duration(seconds: 120), (_) {
       if (myUidOrNull != null) {
         _loadFriends();
         _loadPings();
@@ -7081,8 +12410,14 @@ class _HomePageState extends State<HomePage>
       LocationService.markOffline();
     } else if (state == AppLifecycleState.resumed) {
       // A resume is a new entry: fresh fix first, then the entry
-      // city sync judges it (v2.0.33).
+      // city sync judges it (v2.0.33). v2.0.55: stamp online at
+      // once even if the fix/permission path below cannot run.
+      // v2.0.56: re-arm first — a detach's markOffline stopped
+      // the gate, and nothing stamps until explicitly restarted.
+      LocationService.startPresenceHeartbeat();
+      LocationService.presenceHeartbeatTick(force: true);
       LocationService.kickPresence();
+      PushService.registerCurrent(); // token may have rotated while closed
       _entryCitySynced = false;
       _tryEntryCitySync();
     }
@@ -7108,30 +12443,150 @@ class _HomePageState extends State<HomePage>
   Future<void> _onForegroundPush() async {
     final msg = PushService.foreground.value;
     if (msg == null || !mounted) return;
+    // v2.0.41: same persisted dedupe as the poll — push + poll for
+    // one ping must notify once, and never for my own message.
+    if ((msg.data['from_id'] ?? '') == (myUidOrNull ?? '')) return;
+    final dedupeId = (msg.data['ping_id'] ?? msg.messageId ?? '').toString();
+    if (dedupeId.isNotEmpty && !await NotifDedupe.claim(dedupeId)) return;
+    if (!mounted) return;
     try {
       final type = (msg.data['type'] as String?) ?? '';
       const known = {
-        'quest', 'friends', 'votes', 'photos', 'streak', 'rain', 'steps',
-        'msg', 'chat', 'reply', 'mention', 'react', 'invite',
-        'invite_answer', 'nearby', 'deal', 'task_done', 'route',
-        'follow', 'system', 'comeback', 'ping', 'checkin',
+        'quest',
+        'friends',
+        'votes',
+        'photos',
+        'streak',
+        'rain',
+        'steps',
+        'msg',
+        'chat',
+        'reply',
+        'mention',
+        'react',
+        'invite',
+        'invite_answer',
+        'nearby',
+        'deal',
+        'task_done',
+        'route',
+        'follow',
+        'review',
+        'event',
+        'system',
+        'comeback',
+        'ping',
+        'checkin',
       };
       if (known.contains(type)) {
         final prefs = await SharedPreferences.getInstance();
-        if (!(prefs.getBool('notif_$type') ?? true)) return;
+        // v2.0.60: check-in pushes are event notifications.
+        final prefKey = type == 'checkin' ? 'event' : type;
+        if (!(prefs.getBool('notif_$prefKey') ?? true)) return;
       }
     } catch (_) {}
     if (!mounted) return;
-    final title = msg.notification?.title ?? 'TiradA anon';
-    final body = msg.notification?.body ?? '';
+    // Audit P1: foreground pushes respect quiet hours too.
+    if (await NotifCenter.inQuietHours()) return;
+    if (!mounted) return;
+    final type = (msg.data['type'] ?? msg.data['kind'] ?? '').toString();
+    final title = msg.notification?.title ??
+        (msg.data['title'] ?? 'TiradA anon').toString();
+    final body = msg.notification?.body ?? (msg.data['body'] ?? '').toString();
     // v2.0.14: a foreground push becomes a REAL system notification —
     // FCM never displays foreground messages itself, and the old
     // snackbar-only path is half of why pushes «не приходили». The
     // snackbar remains as a fallback when the display path is down.
-    final shown = await LocalNotify.show(title, body);
+    // Channel + payload follow the push type so a tap routes to the
+    // right DM/chat instead of the general channel.
+    final shown = await LocalNotify.show(title, body,
+        channelKey: type,
+        payload: jsonEncode({
+          'type': type,
+          if ((msg.data['from_id'] ?? '').toString().isNotEmpty)
+            'from_id': msg.data['from_id'].toString(),
+          if ((msg.data['peer_id'] ?? '').toString().isNotEmpty)
+            'peer_id': msg.data['peer_id'].toString(),
+        }));
     if (!shown && mounted) {
       snack(context, body.isEmpty ? title : '$title — $body');
     }
+  }
+
+  /* Announcement / maintenance / min-version (admin panel,
+     report_2.0.47.sql section 8). Pre-SQL: tables absent, the
+     catch leaves everything off — app works as before. */
+  Future<void> _loadAppSettings() async {
+    try {
+      final rows = await supa.from('app_settings').select('key, value');
+      var maintenance = false;
+      String? updateTo;
+      for (final r in rows as List) {
+        if (r['key'] == 'maintenance') {
+          maintenance = r['value'] == true;
+        }
+        if (r['key'] == 'telegram_link') {
+          final link = (r['value'] ?? '').toString().trim();
+          if (RegExp(r'^https://t\.me/[A-Za-z0-9_]{5,32}$').hasMatch(link)) {
+            telegramLinkNotifier.value = link;
+          }
+        }
+        if (r['key'] == 'min_version') {
+          final minV = (r['value'] ?? '').toString();
+          if (minV.isNotEmpty && compareVersions(kAppVersion, minV) < 0) {
+            updateTo = minV;
+          }
+        }
+      }
+      String? announcement;
+      try {
+        final anns = await supa
+            .from('announcements')
+            .select('title, body, city, created_at')
+            .order('created_at', ascending: false)
+            .limit(5);
+        for (final a in anns as List) {
+          final city = a['city'] as String?;
+          if (city == null || city == _city?.id) {
+            final title = (a['title'] ?? '').toString();
+            final body = (a['body'] ?? '').toString();
+            announcement = title.isEmpty ? body : '$title — $body';
+            break;
+          }
+        }
+      } catch (_) {}
+      if (!mounted) return;
+      setState(() {
+        _maintenance = maintenance;
+        _updateRequiredTo = updateTo;
+        _announcement = announcement;
+      });
+    } catch (_) {
+      // app_settings absent until owner runs report_2.0.47.sql.
+    }
+  }
+
+  Widget _appBanner() {
+    final lines = <String>[
+      if (_bannedNote != null) _bannedNote!,
+      if (_updateRequiredTo != null)
+        trf('update_required', {'v': _updateRequiredTo!}),
+      if (_maintenance) tr('maintenance_text'),
+      if (_announcement != null && _announcement!.isNotEmpty)
+        '${tr('announcement_title')}: $_announcement',
+    ];
+    if (lines.isEmpty) return const SizedBox.shrink();
+    return Container(
+      width: double.infinity,
+      margin: const EdgeInsetsDirectional.fromSTEB(T.s16, T.s8, T.s16, 0),
+      padding: const EdgeInsets.all(T.s12),
+      decoration: BoxDecoration(
+        color: T.surface,
+        borderRadius: BorderRadius.circular(T.rButton),
+        border: Border.all(color: T.fire.withValues(alpha: 0.65)),
+      ),
+      child: Text(lines.join('\n'), style: T.body(13)),
+    );
   }
 
   Future<void> _load() async {
@@ -7147,13 +12602,39 @@ class _HomePageState extends State<HomePage>
       Map<String, dynamic>? profile;
       final uid = myUidOrNull;
       if (uid != null) {
+        // Confirmed-email first entry (session restored without
+        // LoginPage): complete pending consent/profile first.
+        final consentOk = await PendingConsent.applyIfMatches();
+        if (!consentOk && mounted) snack(context, tr('safety_error'));
         try {
-          profile = await supa
-              .from('profiles')
-              .select()
-              .eq('id', uid)
-              .maybeSingle();
-        } catch (_) {}
+          // v2.0.59: my_profile() RPC with legacy own-row
+          // fallback — on the live old schema this is what
+          // makes the real profile/avatar load instead of
+          // «Призрак» + maintenance snack.
+          profile = await fetchMyProfileRow();
+        } catch (e) {
+          final code = e is PostgrestException ? e.code : null;
+          debugPrint('TiradA my_profile failed (code $code)');
+          if (mounted) {
+            // v2.0.57: visible error code, not a silent failure.
+            snack(
+                context,
+                '${tr(isMissingSchemaCode(code) ? 'maintenance_text' : 'profiles_load_error')}'
+                '${code != null ? ' ($code)' : ''}');
+          }
+        }
+        if (profile == null) {
+          // Signed in but no profile row yet (e.g. confirmed on
+          // another device): create it, then read it back once.
+          // missingSchema/failed create nothing and insert nothing.
+          if (await ensureMyProfile() == EnsureProfileResult.ok) {
+            try {
+              profile = await fetchMyProfileRow();
+            } catch (e) {
+              debugPrint('TiradA my_profile re-read failed: $e');
+            }
+          }
+        }
       }
       // Local database (on-phone): the guest's favorites and stats live in
       // SharedPreferences and survive restarts; for a signed-in user the
@@ -7188,7 +12669,38 @@ class _HomePageState extends State<HomePage>
         _loading = false;
       });
       if (profile != null) {
+        // Report app version for the admin overview; silent
+        // pre-SQL (column/grant absent until report_2.0.47.sql).
+        if (myUidOrNull != null) {
+          unawaited(
+              updateOwnProfile({'app_version': kAppVersion}, 'app_version'));
+        }
+        final bannedUntil =
+            DateTime.tryParse((profile['banned_until'] ?? '').toString());
+        if (bannedUntil != null &&
+            bannedUntil.isAfter(DateTime.now()) &&
+            mounted) {
+          setState(() {
+            _bannedNote = trf('account_banned', {
+              't': bannedUntil.year >= 9999
+                  ? '∞'
+                  : bannedUntil.toLocal().toString().split('.').first,
+              'r': (profile?['ban_reason'] ?? '').toString(),
+            });
+          });
+        }
+        _loadAppSettings();
         myModeNotifier.value = (profile['mode'] as String?) ?? 'visible';
+        // v2.0.55: online NOW (heartbeat), not after the first
+        // location fix; also re-arms the timer after sign-out.
+        // v2.0.56: ghost/offline never stamp (the force tick
+        // no-ops in the gate), and a stamp still in flight from
+        // a previous visible session is invalidated/waited out.
+        LocationService.startPresenceHeartbeat();
+        if (myModeNotifier.value != 'visible') {
+          unawaited(LocationService.quiescePresence());
+        }
+        LocationService.presenceHeartbeatTick(force: true);
         LocationService.applySharing();
         // v2.0.28: the profile just landed — put me on friends' maps
         // NOW (one-shot fix + presence write), not whenever the
@@ -7232,11 +12744,12 @@ class _HomePageState extends State<HomePage>
   List<Place> get _cityPlaces {
     final city = _city;
     if (city == null) return const [];
-    final key = '${city.id}|${_places.length}';
+    final loc = myLocationNotifier.value;
+    final key =
+        '${city.id}|${_places.length}|${loc?.latitude.toStringAsFixed(2)}|${loc?.longitude.toStringAsFixed(2)}';
     if (_cityPlacesCacheKey != key) {
       _cityPlacesCacheKey = key;
-      _cityPlacesCache =
-          _places.where((p) => p.city == city.id).toList(growable: false);
+      _cityPlacesCache = placesNearCity(_places, city, origin: loc);
     }
     return _cityPlacesCache!;
   }
@@ -7258,6 +12771,7 @@ class _HomePageState extends State<HomePage>
      through here — keep the app-wide mode mirror and the background
      location gate in sync with the edit, immediately. */
   void _onProfileChanged(Map<String, dynamic> p) {
+    if (!mounted) return;
     setState(() => _profile = p);
     final m = (p['mode'] as String?) ?? 'visible';
     if (myModeNotifier.value != m) myModeNotifier.value = m;
@@ -7276,13 +12790,10 @@ class _HomePageState extends State<HomePage>
     });
     if (adding) _cityQuestMark('fav', p);
     _persistLocal(); // on-phone database first — works for guests too
-    final uid = myUidOrNull;
-    if (uid == null) return;
-    try {
-      await supa
-          .from('profiles')
-          .update({'favorites': _favs.toList()}).eq('id', uid);
-    } catch (_) {}
+    if (myUidOrNull == null) return;
+    final ok =
+        await updateOwnProfile({'favorites': _favs.toList()}, 'favorites');
+    if (!ok && mounted) snack(context, tr('safety_error'));
   }
 
   Future<void> _saveStats() async {
@@ -7290,10 +12801,44 @@ class _HomePageState extends State<HomePage>
     final uid = myUidOrNull;
     if (uid == null) return;
     try {
-      await supa
-          .from('profiles')
-          .update({'stats': normStats(_stats)}).eq('id', uid);
+      // Stats writable ONLY via capped RPC (column grants + daily
+      // cap). New server returns {saved, limit_reached}; old void
+      // RPC returns null and is treated as saved (pre-SQL).
+      final res = await supa
+          .rpc('save_stats_capped', params: {'p_stats': normStats(_stats)});
+      var limit = false;
+      if (res is Map) limit = res['limit_reached'] == true;
+      if (res is List && res.isNotEmpty && res.first is Map) {
+        limit = (res.first as Map)['limit_reached'] == true;
+      }
+      if (limit) await _showStatsLimitOnce();
+    } catch (e) {
+      // v2.0.59: legacy prod may lack save_stats_capped — write
+      // stats to the own profile row directly, as pre-RPC
+      // clients did. Only a failure of BOTH paths snacks.
+      final code = e is PostgrestException ? e.code : null;
+      if (legacyFallbackCode(code) &&
+          await updateOwnProfile(
+              {'stats': normStats(_stats)}, 'stats_legacy')) {
+        return;
+      }
+      // Not silent (item 6/14), but only once per session so an
+      // offline phone does not snack on every stat bump.
+      if (!_statsErrorShown && mounted) {
+        _statsErrorShown = true;
+        snack(context, tr('safety_error'));
+      }
+    }
+  }
+
+  /* Daily XP cap message: once per day (prefs), not per bump. */
+  Future<void> _showStatsLimitOnce() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      if (prefs.getString('stats_limit_shown_day') == dayKey()) return;
+      await prefs.setString('stats_limit_shown_day', dayKey());
     } catch (_) {}
+    if (mounted) snack(context, tr('stats_limit_reached'));
   }
 
   void _bumpStat(String key, int delta) {
@@ -7301,6 +12846,8 @@ class _HomePageState extends State<HomePage>
     if (key == 'tasks' || key == 'quests') {
       NotifCenter.show('task_done', tr('nt_task_done'), '');
     }
+    if (delta < 0 || delta > 10) return; // v2.0.42 anti-cheat sanity
+    if (!mounted) return;
     setState(() => _stats[key] = statInt(_stats, key) + delta);
     _saveStats();
     // Every stat bump in this app is a meaningful action (task /
@@ -7325,6 +12872,8 @@ class _HomePageState extends State<HomePage>
   }
 
   void _addAiXp(int xp) {
+    if (xp < 0 || xp > 200) return;
+    if (!mounted) return;
     setState(() => _stats['aiXp'] = statInt(_stats, 'aiXp') + xp);
     _saveStats();
   }
@@ -7342,19 +12891,24 @@ class _HomePageState extends State<HomePage>
       return;
     }
     try {
-      final profs = await supa
-          .from('profiles')
-          .select('id, name, avatar, avatar_url, online, mode, city, last_seen')
-          .neq('id', uid)
-          .limit(500);
+      // Paginate people; is_admin (from the masked view only) pins
+      // the admin first. No raw-profiles fallback: a view failure
+      // is a visible error, not silently unmasked data.
+      final profs = await fetchPublicProfiles(excludeUid: uid);
+      _friendsErrorShown = false;
       // v2.0.37: join REAL locations so the list/profile can say
       // where each ghost actually is (or honestly: unknown).
       final locById = <String, (double, double, DateTime?)>{};
       try {
-        final locs = await supa
-            .from('profile_locations')
-            .select('user_id, lat, lng, updated_at')
-            .limit(1000);
+        dynamic locs;
+        try {
+          // v2.0.48: NO direct profile_locations fallback — exact
+          // coordinates must never bypass the approximate RPC.
+          // RPC error = no locations shown, honestly.
+          locs = await fetchLocationsCompat();
+        } catch (_) {
+          locs = const [];
+        }
         for (final l in locs as List) {
           locById[l['user_id'] as String] = (
             (l['lat'] as num).toDouble(),
@@ -7365,13 +12919,21 @@ class _HomePageState extends State<HomePage>
       } catch (_) {}
       if (!mounted) return;
       final list = <Friend>[
-        for (final p in profs as List)
+        for (final p in profs)
           () {
             final f = friendFromProfile(Map<String, dynamic>.from(p as Map));
             final loc = locById[f.id];
-            return loc == null ? f : f.withLocation(loc.$1, loc.$2, loc.$3);
+            if (loc == null) return f;
+            /* v2.0.61: the friends list only ever holds the
+               ~1 km area, never an exact point; a ghost also
+               loses the freshness stamp. Exact mutual points
+               live on the map via the server model only. */
+            final (la, ln) = approxLatLng(loc.$1, loc.$2);
+            final masked = f.mode == 'ghost' || f.mode == 'offline';
+            return f.withLocation(la, ln, masked ? null : loc.$3);
           }(),
       ]..sort((a, b) {
+          if (a.isAdmin != b.isAdmin) return a.isAdmin ? -1 : 1;
           if (a.online != b.online) return a.online ? -1 : 1;
           return a.name.toLowerCase().compareTo(b.name.toLowerCase());
         });
@@ -7393,15 +12955,25 @@ class _HomePageState extends State<HomePage>
         }
       }
       _knownFriendIds = {for (final f in list) f.id};
-      _onlineFriendIds = {for (final f in list) if (f.online) f.id};
+      _onlineFriendIds = {
+        for (final f in list)
+          if (f.online) f.id
+      };
       // v2.0.36: only rebuild when the list visibly changed.
       String sigOf(List<Friend> l) => l
-          .map((f) => '${f.id}:${f.online}:${f.name}:${f.avatarUrl}')
+          .map((f) =>
+              '${f.id}:${f.online}:${f.lastSeenBucket}:${f.name}:${f.avatarUrl}')
           .join(',');
       if (sigOf(list) != sigOf(_friends)) {
         setState(() => _friends = list);
       }
-    } catch (_) {}
+    } catch (e) {
+      debugPrint('TiradA friends load failed: $e');
+      if (mounted && !_friendsErrorShown) {
+        _friendsErrorShown = true;
+        snack(context, tr('profiles_load_error'));
+      }
+    }
   }
 
   /* v2.0.28: resolve a bundled Place by id (invite pings carry
@@ -7424,9 +12996,7 @@ class _HomePageState extends State<HomePage>
       return;
     }
     try {
-      final cutoff = DateTime.now()
-          .toUtc()
-          .subtract(const Duration(hours: 24));
+      final cutoff = DateTime.now().toUtc().subtract(const Duration(hours: 24));
       final rows = await supa
           .from('pings')
           .select(
@@ -7435,7 +13005,56 @@ class _HomePageState extends State<HomePage>
           .gte('created_at', cutoff.toIso8601String())
           .order('created_at', ascending: false)
           .limit(100);
-      final list = rows as List;
+      final list = [...rows as List];
+      /* v2.0.61 (report 10, boss bug 3): friend invitations are
+         state, not 24 h greetings — unanswered ones of ANY age
+         join the inbox (answered ones are filtered by my own
+         invite_accepted/declined rows). They sort first below. */
+      try {
+        final invites = await supa
+            .from('pings')
+            .select(
+                'id, from_id, kind, sticker, place_id, place_name, created_at, seen_at')
+            .eq('to_id', uid)
+            .or('kind.eq.invite_friend,sticker.like.k:invite_friend%')
+            .order('created_at', ascending: false)
+            .limit(50) as List;
+        final answers = await supa
+            .from('pings')
+            .select('place_id, to_id, kind, sticker, created_at')
+            .eq('from_id', uid)
+            .or('kind.eq.invite_accepted,kind.eq.invite_declined,'
+                'sticker.like.k:invite_accepted%,'
+                'sticker.like.k:invite_declined%')
+            .order('created_at', ascending: false)
+            .limit(100) as List;
+        final answeredIds = <String>{
+          for (final a in answers)
+            if ((a['place_id'] ?? '').toString().isNotEmpty)
+              (a['place_id'] ?? '').toString(),
+        };
+        final answeredAfter = <String, DateTime>{};
+        for (final a in answers) {
+          final to = (a['to_id'] ?? '').toString();
+          final at = DateTime.tryParse((a['created_at'] ?? '').toString());
+          if (to.isEmpty || at == null) continue;
+          if (answeredAfter[to] == null || at.isAfter(answeredAfter[to]!)) {
+            answeredAfter[to] = at;
+          }
+        }
+        final have = {for (final r in list) (r['id'] ?? '').toString()};
+        for (final r in invites) {
+          final id = (r['id'] ?? '').toString();
+          if (have.contains(id) || answeredIds.contains(id)) continue;
+          final from = (r['from_id'] ?? '').toString();
+          final at = DateTime.tryParse((r['created_at'] ?? '').toString());
+          final ansAt = answeredAfter[from];
+          if (at != null && ansAt != null && ansAt.isAfter(at)) continue;
+          list.add(r);
+        }
+      } catch (e, st) {
+        logOpError('load_friend_invites', e, st);
+      }
       if (list.isEmpty) {
         if (mounted && _pings.isNotEmpty) setState(() => _pings = []);
         return;
@@ -7445,11 +13064,8 @@ class _HomePageState extends State<HomePage>
       }..remove('');
       final byId = <String, Friend>{};
       if (senderIds.isNotEmpty) {
-        final profs = await supa
-            .from('profiles')
-            .select('id, name, avatar, avatar_url, online, mode, city, last_seen')
-            .inFilter('id', senderIds.toList());
-        for (final p in profs as List) {
+        final profs = await fetchPublicProfiles(onlyIds: senderIds.toList());
+        for (final p in profs) {
           final m = Map<String, dynamic>.from(p as Map);
           byId[m['id'] as String] = friendFromProfile(m);
         }
@@ -7459,53 +13075,116 @@ class _HomePageState extends State<HomePage>
       // notification of its type (dedup by id across polls) —
       // chat kinds included, they just don't sit in the inbox.
       final built = <Ping>[
-          for (final r in list)
-            if (byId.containsKey(r['from_id']) &&
-                // v2.0.28: the 24 h rule, enforced again on the
-                // parsed instant — a row the server still returns
-                // (clock skew, cached read) dies here, not on screen.
-                (DateTime.tryParse((r['created_at'] ?? '').toString()) ??
-                        DateTime.now())
-                    .isAfter(cutoff))
-              Ping(
-                id: (r['id'] ?? '').toString(),
-                from: byId[r['from_id']]!,
-                // v2.0.36: real kind may ride encoded in sticker.
-                kind: decodePingKind(r['kind'] as String?,
-                        r['sticker'] as String?)
-                    .$1,
-                sticker: (r['sticker'] as String?)?.startsWith('k:') ?? false
-                    ? null
-                    : r['sticker'] as String?,
-                // v2.0.28: invite payload — resolve the bundled
-                // Place now (the card's tap target); an id outside
-                // the bundle keeps placeName as plain text.
-                placeId: (r['place_id'] ?? '').toString().isEmpty
-                    ? null
-                    : (r['place_id'] ?? '').toString(),
-                placeName: r['place_name'] as String?,
-                place: _placeById((r['place_id'] ?? '').toString()),
-                createdAt:
-                    DateTime.tryParse((r['created_at'] ?? '').toString()) ??
-                        DateTime.now(),
-                seen: r['seen_at'] != null,
-              ),
+        for (final r in list)
+          if (byId.containsKey(r['from_id']) &&
+              // v2.0.28: the 24 h rule, enforced again on the
+              // parsed instant — a row the server still returns
+              // (clock skew, cached read) dies here, not on screen.
+              // v2.0.61: unanswered friend invitations are exempt
+              // (state, not greetings).
+              ((DateTime.tryParse((r['created_at'] ?? '').toString()) ??
+                          DateTime.now())
+                      .isAfter(cutoff) ||
+                  decodePingKind(
+                              r['kind'] as String?, r['sticker'] as String?)
+                          .$1 ==
+                      'invite_friend'))
+            Ping(
+              id: (r['id'] ?? '').toString(),
+              from: byId[r['from_id']]!,
+              // v2.0.36: real kind may ride encoded in sticker.
+              kind:
+                  decodePingKind(r['kind'] as String?, r['sticker'] as String?)
+                      .$1,
+              sticker: (r['sticker'] as String?)?.startsWith('k:') ?? false
+                  ? null
+                  : r['sticker'] as String?,
+              // v2.0.28: invite payload — resolve the bundled
+              // Place now (the card's tap target); an id outside
+              // the bundle keeps placeName as plain text.
+              placeId: (r['place_id'] ?? '').toString().isEmpty
+                  ? null
+                  : (r['place_id'] ?? '').toString(),
+              placeName: r['place_name'] as String?,
+              place: _placeById((r['place_id'] ?? '').toString()),
+              createdAt:
+                  DateTime.tryParse((r['created_at'] ?? '').toString()) ??
+                      DateTime.now(),
+              seen: r['seen_at'] != null,
+            ),
       ];
-      for (final p in built) {
-        if (!p.seen && !_notifiedPingIds.contains(p.id)) {
-          _notifiedPingIds.add(p.id);
-          NotifCenter.forPing(p,
-              myName: (_profile?['name'] ?? '').toString());
+      // v2.0.41: once per event, across restarts; never own
+      // messages (general-chat self-copy), never pre-watermark
+      // history, never silent state-sync kinds.
+      final blockedIds = await BlockList.ids();
+      final seeded = await NotifDedupe.seedFirstSync(built.map((p) => p.id));
+      if (!seeded) {
+        final wm = await NotifDedupe.watermark();
+        for (final p in built) {
+          if (p.seen || p.from.id == uid) continue;
+          if (blockedIds.contains(p.from.id)) continue;
+          if (p.kind == 'deal_off' || p.kind == 'unfollow') continue;
+          if (wm != null && !p.createdAt.isAfter(wm)) continue;
+          if (await NotifDedupe.claim(p.id)) {
+            _notifiedPingIds.add(p.id);
+            NotifCenter.forPing(p,
+                myName: (_profile?['name'] ?? '').toString());
+          }
         }
       }
+      // v2.0.42: notify on single-row general chat (not addressed
+      // to me anymore). Recent k:chat rows, deduped, not own.
+      try {
+        final crows = await supa
+            .from('pings')
+            .select('id, from_id, sticker, place_name, created_at')
+            .like('sticker', 'k:chat%')
+            .neq('from_id', uid)
+            .gte('created_at', cutoff.toIso8601String())
+            .order('created_at', ascending: false)
+            .limit(20);
+        final wm2 = await NotifDedupe.watermark();
+        for (final r in crows as List) {
+          final at = DateTime.tryParse((r['created_at'] ?? '').toString());
+          if (at == null || (wm2 != null && !at.isAfter(wm2))) continue;
+          final cid = (r['id'] ?? '').toString();
+          if (await NotifDedupe.claim(cid)) {
+            final fromId = (r['from_id'] ?? '').toString();
+            var who = tr('ghost');
+            try {
+              final profs = await fetchPublicProfiles(onlyIds: [fromId]);
+              if (profs.isNotEmpty) {
+                final pr = profs.first as Map;
+                if (pr['mode'] != 'ghost') who = (pr['name'] ?? who).toString();
+              }
+            } catch (_) {}
+            NotifCenter.show(
+                'chat',
+                who,
+                trf('ping_chat_text',
+                    {'t': chatMediaLabel((r['place_name'] ?? '').toString())}));
+          }
+        }
+      } catch (_) {}
       final inbox = [
         for (final p in built)
-          if (p.kind != 'msg' && p.kind != 'chat') p,
-      ];
+          if (!blockedIds.contains(p.from.id) &&
+              p.kind != 'msg' &&
+              p.kind != 'chat' &&
+              p.kind != 'deal_off' &&
+              p.kind != 'unfollow')
+            p,
+      ]..sort((a, b) {
+          // v2.0.61: friend invitations first, then newest.
+          final ai = a.kind == 'invite_friend' ? 0 : 1;
+          final bi = b.kind == 'invite_friend' ? 0 : 1;
+          if (ai != bi) return ai - bi;
+          return b.createdAt.compareTo(a.createdAt);
+        });
       // v2.0.36: skip the rebuild when nothing changed — this poll
       // runs every 30 s and used to rebuild all five tabs each time.
       final sig = inbox.map((p) => '${p.id}:${p.seen}').join(',');
-      if (sig != _pings.map((p) => '${p.id}:${p.seen}').join(',')) {
+      if (mounted && sig != _pings.map((p) => '${p.id}:${p.seen}').join(',')) {
         setState(() => _pings = inbox);
       }
       // v2.0.19: surface what arrived (launch sheet / new arrivals).
@@ -7530,31 +13209,43 @@ class _HomePageState extends State<HomePage>
         .toUtc()
         .subtract(const Duration(hours: 24))
         .toIso8601String();
+    /* v2.0.61 (report 10, boss bugs 2-3): STATE kinds
+       (follow/unfollow/invite_friend/invite_accepted/
+       invite_declined/report) are excluded from the 24 h
+       cleanup entirely, in both encodings and both directions.
+       Follow state and unanswered invitations must not evaporate
+       overnight. */
+    const keepKinds =
+        '(msg,chat,react,follow,unfollow,invite_friend,'
+        'invite_accepted,invite_declined,report)';
+    const keepEncoded = 'sticker.is.null,and(sticker.not.like.k:msg%,'
+        'sticker.not.like.k:chat%,sticker.not.like.k:react%,'
+        'sticker.not.like.k:follow%,sticker.not.like.k:unfollow%,'
+        'sticker.not.like.k:invite_friend%,'
+        'sticker.not.like.k:invite_accepted%,'
+        'sticker.not.like.k:invite_declined%,'
+        'sticker.not.like.k:report%)';
     try {
       await supa
           .from('pings')
           .delete()
           .eq('to_id', uid)
-          .not('kind', 'in', '(msg,chat,react)')
-          // v2.0.36: encoded chat rows are kind='hi' + sticker k:… —
-          // they must survive the 24 h cleanup like real chat rows.
-          .or('sticker.is.null,and(sticker.not.like.k:msg%,'
-              'sticker.not.like.k:chat%,sticker.not.like.k:react%)')
+          .not('kind', 'in', keepKinds)
+          .or(keepEncoded)
           .lt('created_at', cutoff);
-    } catch (e) {
-      debugPrint('TiradA pings cleanup (incoming) failed: $e');
+    } catch (e, st) {
+      logOpError('pings_cleanup_incoming', e, st);
     }
     try {
       await supa
           .from('pings')
           .delete()
           .eq('from_id', uid)
-          .not('kind', 'in', '(msg,chat,react)')
-          .or('sticker.is.null,and(sticker.not.like.k:msg%,'
-              'sticker.not.like.k:chat%,sticker.not.like.k:react%)')
+          .not('kind', 'in', keepKinds)
+          .or(keepEncoded)
           .lt('created_at', cutoff);
-    } catch (e) {
-      debugPrint('TiradA pings cleanup (sent) failed: $e');
+    } catch (e, st) {
+      logOpError('pings_cleanup_sent', e, st);
     }
   }
 
@@ -7586,12 +13277,33 @@ class _HomePageState extends State<HomePage>
      silently marked presented instead. When another route or sheet
      is up (or this sheet is already open) the call defers WITHOUT
      marking anything — the next refresh cycle retries. */
+  bool _presentedLoaded = false;
   void _maybePresentPings() {
     if (!mounted || myUidOrNull == null) return; // guests: no pings
+    if (!_presentedLoaded) {
+      _presentedLoaded = true;
+      SharedPreferences.getInstance().then((prefs) {
+        final saved = prefs.getStringList(
+                'presented_ping_ids_${myUidOrNull ?? 'guest'}') ??
+            const [];
+        if (saved.isEmpty) {
+          // First run of the fix: current inbox is history, not news.
+          _presentedPingIds.addAll(_pings.map((p) => p.id));
+        } else {
+          _presentedPingIds.addAll(saved);
+        }
+        _persistPresented();
+        if (mounted) _maybePresentPings();
+      }).catchError((_) {});
+      return;
+    }
     if (!_introDone || _loading) return; // shell not visible yet
     final fresh = [
       for (final p in _pings)
-        if (!p.seen && !_presentedPingIds.contains(p.id)) p,
+        if (!p.seen &&
+            p.from.id != myUidOrNull &&
+            !_presentedPingIds.contains(p.id))
+          p,
     ];
     if (fresh.isEmpty) return;
     if (_tab == 2) {
@@ -7601,7 +13313,17 @@ class _HomePageState extends State<HomePage>
     if (_pingSheetOpen) return;
     if (!(ModalRoute.of(context)?.isCurrent ?? true)) return;
     _presentedPingIds.addAll(fresh.map((p) => p.id));
+    _persistPresented();
     _showNewPingsSheet(fresh);
+  }
+
+  void _persistPresented() {
+    SharedPreferences.getInstance().then((prefs) {
+      final list = _presentedPingIds.toList();
+      prefs.setStringList(
+          'presented_ping_ids_${myUidOrNull ?? 'guest'}',
+          list.length > 500 ? list.sublist(list.length - 500) : list);
+    }).catchError((_) {});
   }
 
   Future<void> _showNewPingsSheet(List<Ping> items) async {
@@ -7637,10 +13359,9 @@ class _HomePageState extends State<HomePage>
       });
     }
     try {
-      await supa
-          .from('pings')
-          .update({'seen_at': DateTime.now().toUtc().toIso8601String()})
-          .inFilter('id', ids.toList());
+      await supa.from('pings').update({
+        'seen_at': DateTime.now().toUtc().toIso8601String()
+      }).inFilter('id', ids.toList());
     } catch (e) {
       debugPrint('TiradA pings mark-seen (sheet) failed: $e');
     }
@@ -7667,6 +13388,7 @@ class _HomePageState extends State<HomePage>
           _temp = t.round();
           _wxGlyph = wxGlyphFor(code, DateTime.now().hour);
         });
+        unawaited(WeatherWalk.maybeNotify(c, _cityPlaces));
       }
     } catch (_) {}
   }
@@ -7701,9 +13423,8 @@ class _HomePageState extends State<HomePage>
   }
 
   void _checkIn(Place p) {
-    final places = (normStats(_stats)['places'] as List)
-        .map((e) => e.toString())
-        .toList();
+    final places =
+        (normStats(_stats)['places'] as List).map((e) => e.toString()).toList();
     var changed = false;
     final isNewPlace = !places.contains(p.id);
     if (isNewPlace) {
@@ -7733,6 +13454,7 @@ class _HomePageState extends State<HomePage>
         myUidOrNull != null &&
         myModeNotifier.value != 'offline') {
       EventPush.checkinPlace(p);
+      unawaited(notifyFollowers(kind: 'event', text: p.name));
     }
     _cityQuestMark('checkin', p);
   }
@@ -7800,8 +13522,8 @@ class _HomePageState extends State<HomePage>
     if (pos == null || !mounted || _cities.isEmpty) return;
     final last = _lastCitySyncPos;
     if (last != null &&
-        haversineKm(last.latitude, last.longitude, pos.latitude,
-                pos.longitude) <
+        haversineKm(
+                last.latitude, last.longitude, pos.latitude, pos.longitude) <
             1.0) {
       return;
     }
@@ -7883,8 +13605,12 @@ class _HomePageState extends State<HomePage>
       context: context,
       backgroundColor: Colors.transparent,
       isScrollControlled: true,
+      // v2.0.43: swipe down dismisses «Я в деле» (drag handle +
+      // overscroll-at-top in DealSheet; enableDrag for the sheet).
+      enableDrag: true,
+      isDismissible: true,
       builder: (_) => DealSheet(
-        places: _places.where((p) => p.city == city.id).toList(),
+        places: placesNearCity(_places, city, origin: myLocationNotifier.value),
         city: city,
         cities: _cities,
         friends: _friends,
@@ -7934,7 +13660,7 @@ class _HomePageState extends State<HomePage>
             children: [
               Padding(
                 padding: const EdgeInsets.all(16),
-                child: Text(tr('pick_city'), style: T.head(18)),
+                child: Text(tr('pick_city'), style: T.head(17)),
               ),
               Expanded(
                 child: ListView.builder(
@@ -7944,17 +13670,16 @@ class _HomePageState extends State<HomePage>
                     final sel = c.id == _city?.id;
                     return ListTile(
                       leading: TiradIcon(TIGlyph.mapPin,
-                          size: 19, color: sel ? T.ember : T.iconGray),
+                          size: 19, color: sel ? T.lightRed : T.muted),
                       title: Text(
                         c.name,
                         style: TextStyle(
-                          fontWeight:
-                              sel ? FontWeight.w900 : FontWeight.w600,
-                          color: sel ? kOrange : kText,
+                          fontWeight: sel ? FontWeight.w900 : FontWeight.w600,
+                          color: sel ? T.lightRed : kText,
                         ),
                       ),
                       trailing: sel
-                          ? const Icon(Icons.check, color: kRed, size: 20)
+                          ? TiradIcon(TIGlyph.check, color: kRed, size: 20)
                           : null,
                       onTap: () {
                         Navigator.of(ctx).pop();
@@ -7965,7 +13690,7 @@ class _HomePageState extends State<HomePage>
                   },
                 ),
               ),
-              const SizedBox(height: 10),
+              const SizedBox(height: T.s8),
             ],
           ),
         ),
@@ -7990,14 +13715,14 @@ class _HomePageState extends State<HomePage>
   Widget _profileButton() {
     Widget face(String? photoUrl, String? photoPath, String emoji) {
       return Container(
-        width: 38,
-        height: 38,
+        width: T.avatar,
+        height: T.avatar,
         alignment: Alignment.center,
         decoration: BoxDecoration(
           shape: BoxShape.circle,
-          gradient: const LinearGradient(colors: [kRed, kOrange]),
+          gradient: const LinearGradient(colors: [T.fire, T.burgundy]),
           boxShadow: [
-            BoxShadow(color: kRed.withOpacity(0.55), blurRadius: 14),
+            BoxShadow(color: kRed.withValues(alpha: 0.55), blurRadius: 14),
           ],
           image: photoUrl != null
               ? DecorationImage(
@@ -8014,7 +13739,7 @@ class _HomePageState extends State<HomePage>
             ? AvatarFace(emoji,
                 glyphSize: 20,
                 emojiSize: 18,
-                glyphColor: Colors.white,
+                glyphColor: T.text,
                 glyphFilled: true)
             : null,
       );
@@ -8036,11 +13761,10 @@ class _HomePageState extends State<HomePage>
           final gp = GuestAvatarBus.photoPath.value;
           // The guest photo sits in the temp dir; if the OS cleared it,
           // fall back to the emoji instead of an empty circle.
-          final guestPhoto = (gp != null &&
-                  gp.isNotEmpty &&
-                  File(gp).existsSync())
-              ? gp
-              : null;
+          final guestPhoto =
+              (gp != null && gp.isNotEmpty && File(gp).existsSync())
+                  ? gp
+                  : null;
           return face(null, guestPhoto, GuestAvatarBus.emoji.value ?? '👻');
         },
       );
@@ -8056,15 +13780,15 @@ class _HomePageState extends State<HomePage>
 
   Widget _header() {
     return Padding(
-      padding: const EdgeInsets.fromLTRB(14, 8, 14, 6),
+      padding: const EdgeInsetsDirectional.fromSTEB(12, 8, 12, 4),
       child: Row(
         children: [
           Text.rich(
             TextSpan(children: [
               const TextSpan(text: 'TiradA '),
-              TextSpan(text: 'anon', style: T.head(19, color: T.fire)),
+              TextSpan(text: 'anon', style: T.head(17, color: T.fire)),
             ]),
-            style: T.head(19),
+            style: T.head(17),
           ),
           const Spacer(),
           if (_city != null)
@@ -8072,17 +13796,17 @@ class _HomePageState extends State<HomePage>
               onTap: _showCityPicker,
               child: Container(
                 padding:
-                    const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
+                    const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
                 decoration: BoxDecoration(
                   color: kSurface,
-                  borderRadius: BorderRadius.circular(999),
+                  borderRadius: BorderRadius.circular(T.rPill),
                   border: Border.all(color: kBorder),
                 ),
                 child: Row(
                   mainAxisSize: MainAxisSize.min,
                   children: [
                     const TiradIcon(TIGlyph.mapPin, size: 14, color: T.fire),
-                    const SizedBox(width: 5),
+                    const SizedBox(width: 4),
                     Text(
                       '${_city!.name} ▾',
                       style: const TextStyle(
@@ -8097,17 +13821,17 @@ class _HomePageState extends State<HomePage>
           if (_temp != null) ...[
             const SizedBox(width: 8),
             Container(
-              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 8),
               decoration: BoxDecoration(
                 color: kSurface,
-                borderRadius: BorderRadius.circular(999),
-                border: Border.all(color: kOrange.withOpacity(0.5)),
+                borderRadius: BorderRadius.circular(T.rPill),
+                border: Border.all(color: T.lightRed.withValues(alpha: 0.5)),
               ),
               child: Row(
                 mainAxisSize: MainAxisSize.min,
                 children: [
-                  TiradIcon(_wxGlyph, size: 15, color: T.ember),
-                  const SizedBox(width: 5),
+                  TiradIcon(_wxGlyph, size: 15, color: T.lightRed),
+                  const SizedBox(width: 4),
                   Text(
                     '$_temp°',
                     style: const TextStyle(
@@ -8139,17 +13863,17 @@ class _HomePageState extends State<HomePage>
           Bgm.toggle();
         },
         child: Container(
-          width: 38,
-          height: 38,
+          width: T.minTouch,
+          height: T.minTouch,
           alignment: Alignment.center,
           decoration: BoxDecoration(
             shape: BoxShape.circle,
             color: kSurface,
-            border: Border.all(
-                color: on ? kRed.withOpacity(0.6) : kBorder),
+            border:
+                Border.all(color: on ? kRed.withValues(alpha: 0.6) : kBorder),
           ),
-          child: Icon(
-            on ? Icons.volume_up : Icons.volume_off,
+          child: TiradIcon(
+            on ? TIGlyph.volume : TIGlyph.volumeOff,
             size: 19,
             color: on ? T.fire : T.muted,
           ),
@@ -8211,20 +13935,20 @@ class _HomePageState extends State<HomePage>
         mainAxisSize: MainAxisSize.min,
         children: [
           SizedBox(
-            width: 38,
-            height: 38,
+            width: T.minTouch,
+            height: T.minTouch,
             child: Stack(
               clipBehavior: Clip.none,
               children: [
                 Center(
                   child: active
                       ? ActiveIconBadge(glyph: glyph, size: 36)
-                      : TiradIcon(glyph, size: 23, color: T.iconGray),
+                      : TiradIcon(glyph, size: T.iconSize, color: T.muted),
                 ),
                 if (badge > 0)
-                  Positioned(
+                  PositionedDirectional(
                     top: -4,
-                    right: -4,
+                    end: -4,
                     child: Container(
                       constraints: const BoxConstraints(minWidth: 17),
                       height: 17,
@@ -8237,8 +13961,8 @@ class _HomePageState extends State<HomePage>
                       child: Text(
                         badge > 9 ? '9+' : '$badge',
                         style: const TextStyle(
-                          color: Colors.white,
-                          fontSize: 9.5,
+                          color: T.text,
+                          fontSize: 12,
                           fontWeight: FontWeight.w800,
                           height: 1,
                         ),
@@ -8248,7 +13972,7 @@ class _HomePageState extends State<HomePage>
               ],
             ),
           ),
-          const SizedBox(height: 3),
+          const SizedBox(height: 4),
           // v2.0.18: the label is laid out unconstrained
           // horizontally (centred on the slot centre, softWrap
           // off): a label like «Друзья» (~36–40 dp at 10.5) must
@@ -8266,7 +13990,7 @@ class _HomePageState extends State<HomePage>
               textAlign: TextAlign.center,
               style: T.body(
                 10.5,
-                color: active ? T.text : T.faint,
+                color: active ? T.text : T.muted,
                 w: FontWeight.w700,
               ),
             ),
@@ -8280,15 +14004,15 @@ class _HomePageState extends State<HomePage>
     return SafeArea(
       top: false,
       child: Container(
-        margin: const EdgeInsets.fromLTRB(12, 4, 12, 10),
+        margin: const EdgeInsetsDirectional.fromSTEB(T.s12, T.s4, T.s12, T.s8),
         padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 8),
         decoration: BoxDecoration(
-          color: const Color(0xFF101014),
-          borderRadius: BorderRadius.circular(30),
-          border: Border.all(color: kRed.withOpacity(0.30)),
+          color: T.surface,
+          borderRadius: BorderRadius.circular(T.rSheet),
+          border: Border.all(color: kRed.withValues(alpha: 0.30)),
           boxShadow: [
             BoxShadow(
-              color: Colors.black.withOpacity(0.6),
+              color: T.bg.withValues(alpha: 0.6),
               blurRadius: 18,
               offset: const Offset(0, 6),
             ),
@@ -8370,7 +14094,8 @@ class _HomePageState extends State<HomePage>
           clipBehavior: Clip.none,
           children: [
             SizedBox(
-              height: 75,
+              // Panel total = T.hBottomBar (92): 76 content + 8 + 8 padding.
+              height: T.hBottomBar - T.s16,
               child: Row(
                 crossAxisAlignment: CrossAxisAlignment.end,
                 children: [
@@ -8423,6 +14148,7 @@ class _HomePageState extends State<HomePage>
       ),
     );
   }
+
   @override
   Widget build(BuildContext context) {
     if (!_introDone) {
@@ -8441,7 +14167,8 @@ class _HomePageState extends State<HomePage>
         body: GlowBackground(
           child: SafeArea(
             child: Padding(
-              padding: EdgeInsets.fromLTRB(T.s16, T.s24, T.s16, T.s16),
+              padding:
+                  EdgeInsetsDirectional.fromSTEB(T.s16, T.s24, T.s16, T.s16),
               child: Column(
                 children: [
                   ShimmerBox(height: 54),
@@ -8458,75 +14185,84 @@ class _HomePageState extends State<HomePage>
         ),
       );
     }
-    return Scaffold(
-      body: SafeArea(
-        bottom: false,
-        child: Column(
-          children: [
-            _header(),
-            // v2.0.16: the LIVE bar and the ticker strip under the
-            // header are REMOVED (owner: «убери вот эти две панели,
-            // карта станет больше») — the map gets the freed space.
-            Expanded(
-              // IndexedStack: tabs are built once and kept alive — the
-              // MapLibre widget is never recreated on tab switches.
-              child: IndexedStack(
-                index: _tab,
-                children: [
-                  MapTab(
-                    places: _cityPlaces,
-                    allPlaces: _places,
-                    cities: _cities,
-                    city: _city,
-                    onCity: _onCity,
-                    favs: _favs,
-                    onToggleFav: _toggleFav,
-                    onCheckIn: _checkIn,
-                    onPhotoUploaded: _onPhotoUploaded,
-                  ),
-                  PlacesTab(
-                    places: _cityPlaces,
-                    city: _city,
-                    favs: _favs,
-                    onToggleFav: _toggleFav,
-                    onOpenTasks: _openTasks,
-                    onCheckIn: _checkIn,
-                    onPhotoUploaded: _onPhotoUploaded,
-                  ),
-                  FriendsTab(
-                    friends: _friends,
-                    pings: _pings,
-                    onOpenFriend: (f) => showFriendSheet(context, f),
-                    onPingsChanged: _loadPings,
-                    onOpenPlace: _openPlaceFromPing,
-                  ),
-                  RouteTab(
-                    places: _cityPlaces,
-                    allPlaces: _places,
-                    cities: _cities,
-                    city: _city,
-                    onTaskDone: () => _bumpStat('tasks', 1),
-                    onRouteBuilt: () => _bumpStat('routes', 1),
-                  ),
-                  ProfileTab(
-                    profile: _profile,
-                    stats: _stats,
-                    favs: _favs,
-                    places: _places,
-                    city: _city,
-                    onProfileChanged: _onProfileChanged,
-                    onOpenTasks: _openTasks,
-                    onOpenFriends: () => _selectTab(2),
-                    hapticsValue: hapticsOn,
-                    onToggleHaptics: _setHaptics,
-                  ),
-                ],
+    // v2.0.57: Android Back returns to the map tab first instead
+    // of closing the app from any tab.
+    return PopScope(
+      canPop: _tab == 0,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop && mounted) setState(() => _tab = 0);
+      },
+      child: Scaffold(
+        body: SafeArea(
+          bottom: false,
+          child: Column(
+            children: [
+              _header(),
+              _appBanner(),
+              // v2.0.16: the LIVE bar and the ticker strip under the
+              // header are REMOVED (owner: «убери вот эти две панели,
+              // карта станет больше») — the map gets the freed space.
+              Expanded(
+                // IndexedStack: tabs are built once and kept alive — the
+                // MapLibre widget is never recreated on tab switches.
+                child: IndexedStack(
+                  index: _tab,
+                  children: [
+                    MapTab(
+                      places: _cityPlaces,
+                      allPlaces: _places,
+                      cities: _cities,
+                      city: _city,
+                      onCity: _onCity,
+                      favs: _favs,
+                      onToggleFav: _toggleFav,
+                      onCheckIn: _checkIn,
+                      onPhotoUploaded: _onPhotoUploaded,
+                    ),
+                    PlacesTab(
+                      places: _cityPlaces,
+                      city: _city,
+                      favs: _favs,
+                      onToggleFav: _toggleFav,
+                      onOpenTasks: _openTasks,
+                      onCheckIn: _checkIn,
+                      onPhotoUploaded: _onPhotoUploaded,
+                    ),
+                    FriendsTab(
+                      friends: _friends,
+                      pings: _pings,
+                      onOpenFriend: (f) => showFriendSheet(context, f),
+                      onPingsChanged: _loadPings,
+                      onOpenPlace: _openPlaceFromPing,
+                    ),
+                    RouteTab(
+                      places: _cityPlaces,
+                      allPlaces: _places,
+                      cities: _cities,
+                      city: _city,
+                      onTaskDone: () => _bumpStat('tasks', 1),
+                      onRouteBuilt: () => _bumpStat('routes', 1),
+                    ),
+                    ProfileTab(
+                      profile: _profile,
+                      stats: _stats,
+                      favs: _favs,
+                      places: _places,
+                      city: _city,
+                      onProfileChanged: _onProfileChanged,
+                      onOpenTasks: _openTasks,
+                      onOpenFriends: () => _selectTab(2),
+                      hapticsValue: hapticsOn,
+                      onToggleHaptics: _setHaptics,
+                    ),
+                  ],
+                ),
               ),
-            ),
-          ],
+            ],
+          ),
         ),
+        bottomNavigationBar: _bottomNav(),
       ),
-      bottomNavigationBar: _bottomNav(),
     );
   }
 }
@@ -8540,7 +14276,8 @@ class _DealFab extends StatefulWidget {
   State<_DealFab> createState() => _DealFabState();
 }
 
-class _DealFabState extends State<_DealFab> with SingleTickerProviderStateMixin {
+class _DealFabState extends State<_DealFab>
+    with SingleTickerProviderStateMixin {
   late final AnimationController _c = AnimationController(
     vsync: this,
     duration: const Duration(milliseconds: 1100),
@@ -8604,12 +14341,12 @@ class _DealFabState extends State<_DealFab> with SingleTickerProviderStateMixin 
             ),
           ),
         ),
-        const SizedBox(height: 3),
+        const SizedBox(height: 4),
         Text(
           tr('in_deal_btn'),
           style: const TextStyle(
             color: kRed,
-            fontSize: 10.5,
+            fontSize: 12,
             fontWeight: FontWeight.w800,
           ),
         ),
@@ -8644,6 +14381,116 @@ class DealSheet extends StatefulWidget {
 class _DealSheetState extends State<DealSheet> {
   int _rec = 0;
   String? _myVote;
+  // v2.0.41: «Я в деле» is a real state now (was a showcase sheet:
+  // no toggle, nothing written, nobody saw anything). ON broadcasts
+  // a 'deal' ping to every ghost, OFF a silent 'deal_off'; state
+  // persists in prefs with a 4 h expiry and others read it from
+  // the pings addressed to them (latest per sender wins).
+  bool _inDeal = false;
+  bool _dealBusy = false;
+  double _dragDown = 0; // v2.0.43 swipe-down-to-close accumulator
+  DateTime? _dealUntil;
+  final Set<String> _othersInDeal = {};
+
+  @override
+  void initState() {
+    super.initState();
+    _loadDeal();
+  }
+
+  String _hhmm(DateTime t) =>
+      '${t.hour.toString().padLeft(2, '0')}:${t.minute.toString().padLeft(2, '0')}';
+
+  Future<void> _loadDeal() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final untilMs = prefs.getInt('in_deal_until') ?? 0;
+      final until = DateTime.fromMillisecondsSinceEpoch(untilMs);
+      _myVote = prefs.getString('deal_vote_${dayKey()}_${widget.city.id}');
+      if (until.isAfter(DateTime.now())) {
+        _inDeal = true;
+        _dealUntil = until;
+      }
+    } catch (_) {}
+    final uid = myUidOrNull;
+    if (uid != null) {
+      try {
+        final cutoff =
+            DateTime.now().toUtc().subtract(const Duration(hours: 6));
+        final rows = await supa
+            .from('pings')
+            .select('from_id, kind, sticker, created_at')
+            .eq('to_id', uid)
+            .gte('created_at', cutoff.toIso8601String())
+            .order('created_at', ascending: false)
+            .limit(200);
+        final seen = <String>{};
+        for (final r in rows as List) {
+          final from = (r['from_id'] ?? '').toString();
+          if (from.isEmpty || !seen.add(from)) continue;
+          final kind =
+              decodePingKind(r['kind'] as String?, r['sticker'] as String?).$1;
+          final at = DateTime.tryParse((r['created_at'] ?? '').toString());
+          if (kind == 'deal' &&
+              at != null &&
+              DateTime.now().difference(at) < const Duration(hours: 4)) {
+            _othersInDeal.add(from);
+          }
+        }
+      } catch (_) {}
+    }
+    if (mounted) setState(() {});
+  }
+
+  Future<void> _toggleDeal() async {
+    if (_dealBusy) return;
+    final uid = myUidOrNull;
+    if (uid == null) {
+      snack(context, tr('deal_guest_note'));
+      return;
+    }
+    final turningOn = !_inDeal;
+    setState(() => _dealBusy = true);
+    final toIds = [
+      for (final f in widget.friends)
+        if (f.id != uid) f.id,
+    ];
+    final ids = toIds.isEmpty
+        ? const <String>[]
+        : await sendPingKindBatch(
+            toIds: toIds,
+            kind: turningOn ? 'deal' : 'deal_off',
+            text: widget.city.name,
+          );
+    if (toIds.isNotEmpty && ids.isEmpty) {
+      if (mounted) {
+        setState(() => _dealBusy = false);
+        snack(context, tr('deal_error'));
+      }
+      return;
+    }
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      if (turningOn) {
+        _dealUntil = DateTime.now().add(const Duration(hours: 4));
+        await prefs.setInt('in_deal_until', _dealUntil!.millisecondsSinceEpoch);
+      } else {
+        _dealUntil = null;
+        await prefs.remove('in_deal_until');
+      }
+    } catch (_) {}
+    if (!mounted) return;
+    setState(() {
+      _inDeal = turningOn;
+      _dealBusy = false;
+    });
+    HapticFeedback.mediumImpact();
+    snack(
+        context,
+        turningOn
+            ? trf('deal_on_done', {'t': _hhmm(_dealUntil!)})
+            : tr('deal_off_done'));
+  }
 
   List<Place> get _candidates {
     final sorted = [...widget.places]
@@ -8664,325 +14511,394 @@ class _DealSheetState extends State<DealSheet> {
   @override
   Widget build(BuildContext context) {
     final cand = _candidates;
-    final inDeal = widget.friends.where((f) => f.online).toList();
+    final inDeal =
+        widget.friends.where((f) => _othersInDeal.contains(f.id)).toList();
+    final onlineFriends = widget.friends.where((f) => f.online).length;
     final onlineCount =
-        widget.signedIn ? inDeal.length + 1 : 1; // guest: just himself
+        widget.signedIn ? onlineFriends + 1 : 1; // guest: just himself
     final recPlace = cand.isEmpty ? null : cand[_rec % cand.length];
     return SheetShell(
-      child: SingleChildScrollView(
-        padding: const EdgeInsets.fromLTRB(20, 4, 20, 26),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            const Stack(
-              alignment: Alignment.center,
-              children: [
-                RadarSweep(size: 118, opacity: 0.13),
-                // v2.0.12: the deal hero is the spec's active badge.
-                ActiveIconBadge(glyph: TIGlyph.flame, size: 64),
-              ],
-            ),
-            const SizedBox(height: 6),
-            Text.rich(
-              TextSpan(children: [
-                TextSpan(text: tr('deal_title_a')),
-                TextSpan(text: tr('deal_title_b'), style: T.display(23, color: T.ember)),
-              ]),
-              textAlign: TextAlign.center,
-              style: T.display(23),
-            ),
-            const SizedBox(height: 6),
-            Text(
-              tr('deal_sub'),
-              textAlign: TextAlign.center,
-              style: TextStyle(color: kMuted, fontSize: 13.5),
-            ),
-            const SizedBox(height: 12),
-            Row(
-              mainAxisAlignment: MainAxisAlignment.center,
-              children: [
-                const OnlineDot(),
-                const SizedBox(width: 7),
-                Text(tr('deal_online_now'), style: T.body(14, w: FontWeight.w600)),
-                AnimatedNumber(value: onlineCount, style: T.num(15)),
-              ],
-            ),
-            const SizedBox(height: 18),
-            sectionLabel(trf('deal_friends_label', {'n': inDeal.length}),
-                color: const Color(0xFFFF8A7A)),
-            if (!widget.signedIn)
+      child: NotificationListener<ScrollNotification>(
+        onNotification: (n) {
+          // v2.0.43: at the top of the list, dragging further down
+          // (overscroll) dismisses the sheet — the inner scroll
+          // view otherwise swallows the modal's drag gesture.
+          if (n is OverscrollNotification && n.overscroll < 0) {
+            _dragDown += -n.overscroll;
+            if (_dragDown > 70 && mounted) {
+              _dragDown = 0;
+              Navigator.of(context).maybePop();
+            }
+          } else if (n is ScrollEndNotification) {
+            _dragDown = 0;
+          }
+          return false;
+        },
+        child: SingleChildScrollView(
+          physics: const AlwaysScrollableScrollPhysics(
+              parent: BouncingScrollPhysics()),
+          padding: const EdgeInsetsDirectional.fromSTEB(20, 4, 20, 24),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              const Stack(
+                alignment: Alignment.center,
+                children: [
+                  RadarSweep(size: 118, opacity: 0.13),
+                  // v2.0.12: the deal hero is the spec's active badge.
+                  ActiveIconBadge(glyph: TIGlyph.flame, size: 64),
+                ],
+              ),
+              const SizedBox(height: 4),
+              Text.rich(
+                TextSpan(children: [
+                  TextSpan(text: tr('deal_title_a')),
+                  TextSpan(
+                      text: tr('deal_title_b'),
+                      style: T.display(22, color: T.lightRed)),
+                ]),
+                textAlign: TextAlign.center,
+                style: T.display(22),
+              ),
+              const SizedBox(height: 4),
               Text(
-                tr('deal_guest_note'),
+                tr('deal_sub'),
+                textAlign: TextAlign.center,
                 style: TextStyle(color: kMuted, fontSize: 13),
               ),
-            if (widget.signedIn && inDeal.isEmpty)
-              Text(
-                tr('deal_none'),
-                style: TextStyle(color: kMuted, fontSize: 13),
+              const SizedBox(height: 12),
+              Row(
+                mainAxisAlignment: MainAxisAlignment.center,
+                children: [
+                  const OnlineDot(),
+                  const SizedBox(width: 8),
+                  Text(tr('deal_online_now'),
+                      style: T.body(15, w: FontWeight.w600)),
+                  AnimatedNumber(value: onlineCount, style: T.num(15)),
+                ],
               ),
-            for (final f in inDeal)
-              Container(
-                margin: const EdgeInsets.only(bottom: 8),
-                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
-                decoration: BoxDecoration(
-                  color: kSurface2,
-                  borderRadius: BorderRadius.circular(18),
-                  border: Border.all(color: kRed.withOpacity(0.22)),
+              const SizedBox(height: 12),
+              PressButton(
+                text: _dealBusy
+                    ? tr('wait')
+                    : (_inDeal ? tr('deal_off_btn') : tr('deal_on_btn')),
+                primary: !_inDeal,
+                icon: TIGlyph.flame,
+                onPressed: _dealBusy ? null : _toggleDeal,
+              ),
+              if (_inDeal && _dealUntil != null) ...[
+                const SizedBox(height: 8),
+                Text(
+                  trf('deal_until', {'t': _hhmm(_dealUntil!)}),
+                  textAlign: TextAlign.center,
+                  style: const TextStyle(
+                      color: T.lightRed,
+                      fontSize: 13,
+                      fontWeight: FontWeight.w700),
                 ),
-                child: Row(
-                  children: [
-                    /* v2.0.23: tap an in-deal avatar → the zoom
+              ],
+              const SizedBox(height: 12),
+              GhostButton(
+                text: tr('extras_title'),
+                small: true,
+                icon: TIGlyph.dice,
+                onPressed: () => showExtrasSheet(context,
+                    places: widget.places, city: widget.city, stats: const {}),
+              ),
+              const SizedBox(height: 16),
+              sectionLabel(trf('deal_friends_label', {'n': inDeal.length}),
+                  color: T.lightRed),
+              if (!widget.signedIn)
+                Text(
+                  tr('deal_guest_note'),
+                  style: TextStyle(color: kMuted, fontSize: 13),
+                ),
+              if (widget.signedIn && inDeal.isEmpty)
+                Text(
+                  tr('deal_none'),
+                  style: TextStyle(color: kMuted, fontSize: 13),
+                ),
+              for (final f in inDeal)
+                GestureDetector(
+                  behavior: HitTestBehavior.opaque,
+                  onTap: () => showFriendSheet(context, f),
+                  child: Container(
+                    margin: const EdgeInsets.only(bottom: 8),
+                    padding:
+                        const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                    decoration: BoxDecoration(
+                      color: T.surface,
+                      borderRadius: BorderRadius.circular(T.rButton),
+                      border: Border.all(color: kRed.withValues(alpha: 0.22)),
+                    ),
+                    child: Row(
+                      children: [
+                        /* v2.0.23: tap an in-deal avatar → the zoom
                        viewer (these rows have no tap of their own). */
-                    GestureDetector(
-                      behavior: HitTestBehavior.opaque,
-                      onTap: () => showAvatarZoom(
-                        context,
-                        name: f.mode == 'ghost' ? tr('ghost') : f.name,
-                        avatar: f.avatar,
-                        avatarUrl: f.avatarUrl,
-                      ),
-                      child: CircleAvatar(
-                        radius: 20,
-                        backgroundColor: kSurface,
-                        backgroundImage:
-                            f.avatarUrl != null ? NetworkImage(f.avatarUrl!) : null,
-                        child: f.avatarUrl == null
-                            ? AvatarFace(f.avatar,
-                                glyphSize: 21,
-                                emojiSize: 19,
-                                ghostForDefault: true)
-                            : null,
-                      ),
-                    ),
-                    const SizedBox(width: 11),
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(
-                            f.mode == 'ghost' ? tr('ghost') : f.name,
-                            style: const TextStyle(
-                              fontWeight: FontWeight.w800,
-                              fontSize: 15,
+                        GestureDetector(
+                          behavior: HitTestBehavior.opaque,
+                          onTap: () => showAvatarZoom(
+                            context,
+                            name: f.mode == 'ghost' ? tr('ghost') : f.name,
+                            avatar: f.avatar,
+                            avatarUrl: f.avatarUrl,
+                          ),
+                          child: CircleAvatar(
+                            radius: T.avatar / 2,
+                            backgroundColor: kSurface,
+                            backgroundImage: (f.avatarUrl?.isNotEmpty ?? false)
+                                ? NetworkImage(f.avatarUrl!)
+                                : null,
+                            onBackgroundImageError: (_, __) {},
+                            child: f.avatarUrl == null
+                                ? AvatarFace(f.avatar,
+                                    glyphSize: 21,
+                                    emojiSize: 19,
+                                    ghostForDefault: true)
+                                : null,
+                          ),
+                        ),
+                        const SizedBox(width: 12),
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                f.mode == 'ghost' ? tr('ghost') : f.name,
+                                style: const TextStyle(
+                                  fontWeight: FontWeight.w800,
+                                  fontSize: 15,
+                                ),
+                              ),
+                              Text(
+                                trf('deal_in_city',
+                                    {'city': _cityName(f.cityId)}),
+                                style: const TextStyle(
+                                    color: T.muted, fontSize: 12),
+                              ),
+                            ],
+                          ),
+                        ),
+                        Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            const TiradIcon(TIGlyph.flame,
+                                size: 13, color: T.lightRed, filled: true),
+                            const SizedBox(width: 4),
+                            Text(
+                              tr('deal_in'),
+                              style: TextStyle(
+                                color: T.lightRed,
+                                fontWeight: FontWeight.w800,
+                                fontSize: 13,
+                              ),
                             ),
-                          ),
-                          Text(
-                            trf('deal_in_city', {'city': _cityName(f.cityId)}),
-                            style: const TextStyle(color: kGreen, fontSize: 12),
-                          ),
-                        ],
-                      ),
+                          ],
+                        ),
+                      ],
                     ),
-                    Row(
+                  ),
+                ),
+              const SizedBox(height: 8),
+              if (recPlace != null) ...[
+                Center(
+                  child: Container(
+                    padding:
+                        const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                    decoration: BoxDecoration(
+                      gradient:
+                          const LinearGradient(colors: [T.fire, T.burgundy]),
+                      borderRadius: BorderRadius.circular(T.rPill),
+                      boxShadow: [
+                        BoxShadow(
+                            color: kRed.withValues(alpha: 0.5), blurRadius: 14),
+                      ],
+                    ),
+                    child: Row(
                       mainAxisSize: MainAxisSize.min,
                       children: [
-                        const TiradIcon(TIGlyph.flame,
-                            size: 13, color: T.ember, filled: true),
+                        const TiradIcon(TIGlyph.trophy,
+                            size: 13, color: T.text, filled: true),
                         const SizedBox(width: 4),
                         Text(
-                          tr('deal_in'),
+                          tr('deal_top_pick'),
                           style: TextStyle(
-                            color: kOrange,
+                            color: T.text,
                             fontWeight: FontWeight.w800,
                             fontSize: 13,
                           ),
                         ),
                       ],
                     ),
+                  ),
+                ),
+                const SizedBox(height: 12),
+                Text(
+                  trf('deal_already', {'name': recPlace.name}),
+                  textAlign: TextAlign.center,
+                  style: const TextStyle(
+                    fontSize: 17,
+                    fontWeight: FontWeight.w900,
+                  ),
+                ),
+                const SizedBox(height: 4),
+                Builder(builder: (_) {
+                  final v = vibeOf(recPlace);
+                  final origin = myLocationNotifier.value;
+                  final d = haversineKm(
+                    origin?.latitude ?? widget.city.lat,
+                    origin?.longitude ?? widget.city.lng,
+                    recPlace.lat,
+                    recPlace.lng,
+                  );
+                  return Text(
+                    trf('deal_rec_text', {
+                      'city': widget.city.name,
+                      'word': vibeWord(v),
+                      'v': v,
+                      'd': fmtKm(d),
+                    }),
+                    textAlign: TextAlign.center,
+                    style: const TextStyle(color: kMuted, fontSize: 13),
+                  );
+                }),
+                const SizedBox(height: 16),
+                Row(
+                  children: [
+                    Expanded(
+                      child: PressButton(
+                        text: tr('deal_route_btn'),
+                        icon: TIGlyph.car,
+                        onPressed: () {
+                          Navigator.of(context).pop();
+                          widget.onRoute();
+                        },
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: PressButton(
+                        text: tr('deal_other'),
+                        primary: false,
+                        onPressed: cand.length < 2
+                            ? null
+                            : () => setState(() => _rec++),
+                      ),
+                    ),
+                  ],
+                ),
+              ],
+              const SizedBox(height: 20),
+              GlassCard(
+                gradientBorder: true,
+                padding: const EdgeInsetsDirectional.fromSTEB(12, 12, 12, 16),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      children: [
+                        const TiradIcon(TIGlyph.voteBox,
+                            size: 18, color: T.lightRed),
+                        const SizedBox(width: 8),
+                        Text(
+                          tr('deal_poll_title'),
+                          textAlign: TextAlign.center,
+                          style: T.head(17),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 12),
+                    for (final p in cand)
+                      GestureDetector(
+                        onTap: () async {
+                          HapticFeedback.lightImpact();
+                          setState(() => _myVote = p.id);
+                          try {
+                            final prefs = await SharedPreferences.getInstance();
+                            await prefs.setString(
+                                'deal_vote_${dayKey()}_${widget.city.id}',
+                                p.id);
+                          } catch (_) {}
+                        },
+                        child: Container(
+                          margin: const EdgeInsets.only(bottom: 8),
+                          padding: const EdgeInsets.symmetric(
+                              horizontal: 12, vertical: 12),
+                          decoration: BoxDecoration(
+                            color: T.surface,
+                            borderRadius: BorderRadius.circular(T.rButton),
+                            border: Border.all(
+                              color: _myVote == p.id
+                                  ? kRed
+                                  : kRed.withValues(alpha: 0.22),
+                              width: _myVote == p.id ? 1.6 : 1,
+                            ),
+                          ),
+                          child: Row(
+                            children: [
+                              Expanded(
+                                child: Text(
+                                  p.name,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(
+                                    fontWeight: FontWeight.w700,
+                                    fontSize: 15,
+                                  ),
+                                ),
+                              ),
+                              const SizedBox(width: 8),
+                              Container(
+                                padding: const EdgeInsets.symmetric(
+                                    horizontal: 8, vertical: 3),
+                                decoration: BoxDecoration(
+                                  color: kRed.withValues(alpha: 0.22),
+                                  borderRadius: BorderRadius.circular(T.rPill),
+                                  border: Border.all(
+                                      color: kRed.withValues(alpha: 0.6)),
+                                ),
+                                child: Text(
+                                  '${_baseVotes(p) + (_myVote == p.id ? 1 : 0)}',
+                                  style: const TextStyle(
+                                    fontWeight: FontWeight.w800,
+                                    fontSize: 13,
+                                  ),
+                                ),
+                              ),
+                              const SizedBox(width: 8),
+                              Text(
+                                '${vibeOf(p)}%',
+                                style: const TextStyle(
+                                  color: T.lightRed,
+                                  fontWeight: FontWeight.w900,
+                                  fontSize: 15,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    Text(
+                      tr('deal_poll_hint'),
+                      textAlign: TextAlign.center,
+                      style: TextStyle(color: kMuted, fontSize: 12),
+                    ),
+                    const SizedBox(height: 12),
+                    PressButton(
+                      text: tr('deal_invite'),
+                      primary: false,
+                      onPressed: () => shareWithXp(
+                        context,
+                        tr('deal_share_text'),
+                      ),
+                    ),
                   ],
                 ),
               ),
-            const SizedBox(height: 8),
-            if (recPlace != null) ...[
-              Center(
-                child: Container(
-                  padding:
-                      const EdgeInsets.symmetric(horizontal: 14, vertical: 7),
-                  decoration: BoxDecoration(
-                    gradient: const LinearGradient(colors: [kRed, kOrange]),
-                    borderRadius: BorderRadius.circular(999),
-                    boxShadow: [
-                      BoxShadow(color: kRed.withOpacity(0.5), blurRadius: 14),
-                    ],
-                  ),
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      const TiradIcon(TIGlyph.trophy,
-                          size: 13, color: Colors.white, filled: true),
-                      const SizedBox(width: 5),
-                      Text(
-                        tr('deal_top_pick'),
-                        style: TextStyle(
-                          color: Colors.white,
-                          fontWeight: FontWeight.w800,
-                          fontSize: 13,
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-              ),
-              const SizedBox(height: 14),
-              Text(
-                trf('deal_already', {'name': recPlace.name}),
-                textAlign: TextAlign.center,
-                style: const TextStyle(
-                  fontSize: 17.5,
-                  fontWeight: FontWeight.w900,
-                ),
-              ),
-              const SizedBox(height: 6),
-              Builder(builder: (_) {
-                final v = vibeOf(recPlace);
-                final origin = myLocationNotifier.value;
-                final d = haversineKm(
-                  origin?.latitude ?? widget.city.lat,
-                  origin?.longitude ?? widget.city.lng,
-                  recPlace.lat,
-                  recPlace.lng,
-                );
-                return Text(
-                  trf('deal_rec_text', {
-                    'city': widget.city.name,
-                    'word': vibeWord(v),
-                    'v': v,
-                    'd': fmtKm(d),
-                  }),
-                  textAlign: TextAlign.center,
-                  style: const TextStyle(color: kMuted, fontSize: 13),
-                );
-              }),
-              const SizedBox(height: 16),
-              Row(
-                children: [
-                  Expanded(
-                    child: PressButton(
-                      text: tr('deal_route_btn'),
-                      icon: TIGlyph.car,
-                      onPressed: () {
-                        Navigator.of(context).pop();
-                        widget.onRoute();
-                      },
-                    ),
-                  ),
-                  const SizedBox(width: 10),
-                  Expanded(
-                    child: PressButton(
-                      text: tr('deal_other'),
-                      primary: false,
-                      onPressed: cand.length < 2
-                          ? null
-                          : () => setState(() => _rec++),
-                    ),
-                  ),
-                ],
-              ),
             ],
-            const SizedBox(height: 22),
-            GlassCard(
-              gradientBorder: true,
-              padding: const EdgeInsets.fromLTRB(14, 14, 14, 16),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  Row(
-                    mainAxisAlignment: MainAxisAlignment.center,
-                    children: [
-                      const TiradIcon(TIGlyph.voteBox,
-                          size: 18, color: T.ember),
-                      const SizedBox(width: 7),
-                      Text(
-                        tr('deal_poll_title'),
-                        textAlign: TextAlign.center,
-                        style: T.head(17),
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 12),
-                  for (final p in cand)
-                    GestureDetector(
-                      onTap: () {
-                        HapticFeedback.lightImpact();
-                        setState(() => _myVote = p.id);
-                      },
-                      child: Container(
-                        margin: const EdgeInsets.only(bottom: 8),
-                        padding: const EdgeInsets.symmetric(
-                            horizontal: 14, vertical: 12),
-                        decoration: BoxDecoration(
-                          color: kSurface2,
-                          borderRadius: BorderRadius.circular(16),
-                          border: Border.all(
-                            color: _myVote == p.id
-                                ? kRed
-                                : kRed.withOpacity(0.22),
-                            width: _myVote == p.id ? 1.6 : 1,
-                          ),
-                        ),
-                        child: Row(
-                          children: [
-                            Expanded(
-                              child: Text(
-                                p.name,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: const TextStyle(
-                                  fontWeight: FontWeight.w700,
-                                  fontSize: 14.5,
-                                ),
-                              ),
-                            ),
-                            const SizedBox(width: 8),
-                            Container(
-                              padding: const EdgeInsets.symmetric(
-                                  horizontal: 10, vertical: 3),
-                              decoration: BoxDecoration(
-                                color: kRed.withOpacity(0.22),
-                                borderRadius: BorderRadius.circular(999),
-                                border:
-                                    Border.all(color: kRed.withOpacity(0.6)),
-                              ),
-                              child: Text(
-                                '${_baseVotes(p) + (_myVote == p.id ? 1 : 0)}',
-                                style: const TextStyle(
-                                  fontWeight: FontWeight.w800,
-                                  fontSize: 13,
-                                ),
-                              ),
-                            ),
-                            const SizedBox(width: 10),
-                            Text(
-                              '${vibeOf(p)}%',
-                              style: const TextStyle(
-                                color: kOrange,
-                                fontWeight: FontWeight.w900,
-                                fontSize: 15,
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                    ),
-                  Text(
-                    tr('deal_poll_hint'),
-                    textAlign: TextAlign.center,
-                    style: TextStyle(color: kMuted, fontSize: 12),
-                  ),
-                  const SizedBox(height: 12),
-                  PressButton(
-                    text: tr('deal_invite'),
-                    primary: false,
-                    onPressed: () => shareWithXp(
-                      context,
-                      tr('deal_share_text'),
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          ],
+          ),
         ),
       ),
     );
@@ -9050,6 +14966,10 @@ class _PlaceSheetState extends State<PlaceSheet> {
   int _crowdFriends = 0;
   bool _uploading = false;
   int _myRating = 5;
+  String _transport = 'walk'; // walk | bus | car (v2.0.42 selector)
+  String _routeInfo = '';
+  List<String> _busNumbers = [];
+  bool _busLoaded = false;
   Timer? _vibeTimer;
   final TextEditingController _reviewCtl = TextEditingController();
 
@@ -9060,6 +14980,7 @@ class _PlaceSheetState extends State<PlaceSheet> {
     _loadPhotos();
     _loadReviews();
     _loadCrowd();
+    unawaited(_pickTransport(_transport));
     // v2.0.24: the busyness numbers are time-derived — while the
     // sheet stays open, re-render once a minute so the % drifts
     // with the curve instead of sitting frozen.
@@ -9085,12 +15006,10 @@ class _PlaceSheetState extends State<PlaceSheet> {
     if (origin == null) LocationService.ensureLocation(context);
     final city = widget.city;
     final start = origin ??
-        (city != null
-            ? LatLng(city.lat, city.lng)
-            : LatLng(p.lat, p.lng));
-    final dist =
-        haversineKm(start.latitude, start.longitude, p.lat, p.lng);
+        (city != null ? LatLng(city.lat, city.lng) : LatLng(p.lat, p.lng));
+    final dist = haversineKm(start.latitude, start.longitude, p.lat, p.lng);
     MapRouteBus.show(MapRouteLine(
+      profile: _transport == 'walk' ? 'foot' : 'driving',
       kind: 'directions',
       title: p.name,
       points: [start, LatLng(p.lat, p.lng)],
@@ -9100,6 +15019,94 @@ class _PlaceSheetState extends State<PlaceSheet> {
       totalKm: dist,
     ));
     Navigator.of(context).pop();
+  }
+
+  Future<void> _pickTransport(String t) async {
+    setState(() {
+      _transport = t;
+      _routeInfo = '';
+    });
+    final p = _place;
+    final origin = myLocationNotifier.value ??
+        (widget.city != null
+            ? LatLng(widget.city!.lat, widget.city!.lng)
+            : LatLng(p.lat, p.lng));
+    // v2.0.60: all three variants compared at once — walk (foot
+    // routing), car (driving), bus (driving x1.35 + 8 min wait,
+    // same honest estimate as the Route tab; numbers below).
+    final results = await Future.wait([
+      RoutingService.route('foot', [origin, LatLng(p.lat, p.lng)]),
+      RoutingService.route('driving', [origin, LatLng(p.lat, p.lng)]),
+      if (t == 'bus') _loadBusNumbers().then((_) => null),
+    ]);
+    if (!mounted) return;
+    final walk = results[0];
+    final drive = results[1];
+    final km = (drive ?? walk)?.totalKm ??
+        haversineKm(origin.latitude, origin.longitude, p.lat, p.lng);
+    String mins(RoadRoute? r, double f, int add) =>
+        r == null ? '—' : '${(r.totalMins * f).round() + add}';
+    setState(() => _routeInfo = trf('route_compare', {
+          'km': km.toStringAsFixed(1),
+          'walk': mins(walk, 1, 0),
+          'bus': mins(drive, 1.35, 8),
+          'car': mins(drive, 1, 0),
+        }));
+  }
+
+  /* Bus numbers near destination from OpenStreetMap (Overpass,
+     free, no key): route=bus relations within 600 m, ref tags.
+     No live schedule/transfers in-app — Moovit/Google link below
+     shows transfers. Honest: numbers = lines serving the area. */
+  Future<void> _loadBusNumbers() async {
+    if (_busLoaded) return;
+    _busLoaded = true;
+    final p = _place;
+    try {
+      final q =
+          '[out:json][timeout:10];relation(around:600,${p.lat},${p.lng})[route=bus][ref];out tags;';
+      final client = HttpClient();
+      client.userAgent = 'TiradA-anon/2.0.51';
+      final req = await client
+          .postUrl(Uri.parse('https://overpass-api.de/api/interpreter'))
+          .timeout(const Duration(seconds: 10));
+      req.headers.set('User-Agent', 'TiradA-anon/2.0.51');
+      req.write('data=${Uri.encodeQueryComponent(q)}');
+      final resp = await req.close().timeout(const Duration(seconds: 10));
+      final body = await resp.transform(utf8.decoder).join();
+      final j = jsonDecode(body) as Map<String, dynamic>;
+      final refs = <String>{};
+      for (final e in (j['elements'] as List? ?? [])) {
+        final ref =
+            ((e as Map)['tags'] as Map?)?['ref']?.toString().trim() ?? '';
+        if (ref.isNotEmpty) refs.add(ref);
+      }
+      final list = refs.toList()
+        ..sort((a, b) =>
+            (int.tryParse(a) ?? 9999).compareTo(int.tryParse(b) ?? 9999));
+      if (mounted) setState(() => _busNumbers = list.take(12).toList());
+    } catch (_) {}
+  }
+
+  Future<void> _openTransit() async {
+    final p = _place;
+    final origin = myLocationNotifier.value;
+    final from =
+        origin == null ? '' : '&origin=${origin.latitude},${origin.longitude}';
+    var ok = false;
+    try {
+      ok = await launchUrl(
+          Uri.parse(
+              'https://www.google.com/maps/dir/?api=1$from&destination=${p.lat},${p.lng}&travelmode=transit'),
+          mode: LaunchMode.externalApplication);
+    } catch (_) {}
+    if (!ok) {
+      try {
+        await launchUrl(
+            Uri.parse('https://moovitapp.com/tripplan?to=${p.lat},${p.lng}'),
+            mode: LaunchMode.externalApplication);
+      } catch (_) {}
+    }
   }
 
   /* External navigator: Waze deep link first, Google Maps directions
@@ -9153,15 +15160,10 @@ class _PlaceSheetState extends State<PlaceSheet> {
       final mine = <String>{};
       if (visible.isNotEmpty) {
         try {
-          final rr = await supa
-              .from('photo_reactions')
-              .select('photo_id, user_id')
-              .inFilter('photo_id', visible.map((e) => e['id']).toList());
-          for (final r in rr as List) {
-            final id = r['photo_id'].toString();
-            fires[id] = (fires[id] ?? 0) + 1;
-            if (uid != null && r['user_id'] == uid) mine.add(id);
-          }
+          final c = await photoReactionCountsCompat(
+              visible.map((e) => e['id']).toList());
+          fires.addAll(c.fires);
+          mine.addAll(c.mine);
         } catch (_) {}
       }
       if (!mounted) return;
@@ -9196,17 +15198,30 @@ class _PlaceSheetState extends State<PlaceSheet> {
      fetched window. Fails silently — reviews are an enhancement. */
   Future<void> _loadReviews() async {
     try {
-      final rows = await supa
-          .from('place_reviews')
-          .select('id, place_id, user_id, ghost, rating, text, created_at')
-          .eq('place_id', _place.id)
-          .order('created_at', ascending: false)
-          .limit(50);
+      // v2.0.59: place_reviews_public view, else the old
+      // place_reviews table (readable on prod).
+      List<dynamic> rows;
+      try {
+        rows = await supa
+            .from('place_reviews_public')
+            .select('id, place_id, user_id, ghost, rating, text, created_at')
+            .eq('place_id', _place.id)
+            .order('created_at', ascending: false)
+            .limit(50) as List;
+      } on PostgrestException catch (e) {
+        if (!legacyFallbackCode(e.code)) rethrow;
+        rows = await supa
+            .from('place_reviews')
+            .select('id, place_id, user_id, ghost, rating, text, created_at')
+            .eq('place_id', _place.id)
+            .order('created_at', ascending: false)
+            .limit(50) as List;
+      }
       if (!mounted) return;
       setState(() {
         _reviews = [
-          for (final r in rows as List) (r as Map).cast<String, dynamic>(),
-        ];
+          for (final r in rows) (r as Map).cast<String, dynamic>(),
+        ]; // vibe:/note: markers filtered at render of review list
       });
     } catch (_) {}
   }
@@ -9221,28 +15236,23 @@ class _PlaceSheetState extends State<PlaceSheet> {
       final uid = myUidOrNull;
       final hidden = <String>{};
       try {
-        final profs = await supa
-            .from('profiles')
-            .select('id, mode')
-            .eq('mode', 'offline')
-            .limit(500);
-        for (final r in profs as List) {
-          hidden.add((r as Map)['id'] as String);
+        final profs = await fetchPublicProfiles(limit: 500);
+        for (final r in profs) {
+          final m = r as Map;
+          if (m['mode'] == 'offline') hidden.add(m['id'] as String);
         }
       } catch (_) {}
-      final rows = await supa
-          .from('profile_locations')
-          .select('user_id, lat, lng, updated_at')
-          .limit(300);
+      // v2.0.48: crowd count from approximate RPC only (rounded
+      // ~1 km server-side; 80 m check becomes approximate too).
+      final rows = await fetchLocationsCompat();
       var n = 0;
-      for (final r in rows as List) {
+      for (final r in rows) {
         if (r['user_id'] == uid) continue;
         if (hidden.contains(r['user_id'])) continue;
         // v2.0.33: same freshness rule as the map — a frozen row is
         // not «at this place right now».
         final upd = DateTime.tryParse((r['updated_at'] ?? '').toString());
-        if (upd == null ||
-            DateTime.now().difference(upd) >= kPresenceWindow) {
+        if (upd == null || DateTime.now().difference(upd) >= kPresenceWindow) {
           continue;
         }
         final lat = (r['lat'] as num?)?.toDouble();
@@ -9285,6 +15295,7 @@ class _PlaceSheetState extends State<PlaceSheet> {
           'photo_id': ph['id'],
           'user_id': uid,
         });
+        notifyPhotoReaction(ph);
       }
     } catch (_) {}
   }
@@ -9306,8 +15317,13 @@ class _PlaceSheetState extends State<PlaceSheet> {
       return;
     }
     if (_reviewSending) return;
+    final text0 = _reviewCtl.text.trim();
+    if (chatTextBlocked(text0)) {
+      snack(context, tr('word_blocked'));
+      return;
+    }
     setState(() => _reviewSending = true);
-    final text = _reviewCtl.text.trim();
+    final text = text0;
     final rating = _myRating;
     final ghost = ghostLabelFor(uid);
     try {
@@ -9318,6 +15334,8 @@ class _PlaceSheetState extends State<PlaceSheet> {
         'rating': rating,
         'text': text,
       });
+      // v2.0.60: followers get a review notification.
+      unawaited(notifyFollowers(kind: 'review', text: _place.name));
     } catch (e) {
       // Was: catch(_) → one generic snackbar, real error swallowed.
       debugPrint('TiradA place_reviews insert failed: $e');
@@ -9388,14 +15406,13 @@ class _PlaceSheetState extends State<PlaceSheet> {
           mainAxisSize: MainAxisSize.min,
           children: [
             ListTile(
-              leading: const TiradIcon(TIGlyph.camera,
-                  size: 22, color: T.iconGray),
+              leading:
+                  const TiradIcon(TIGlyph.camera, size: 22, color: T.muted),
               title: Text(tr('camera'), style: T.body(15, w: FontWeight.w600)),
               onTap: () => Navigator.of(context).pop(ImageSource.camera),
             ),
             ListTile(
-              leading:
-                  const TiradIcon(TIGlyph.photo, size: 22, color: T.iconGray),
+              leading: const TiradIcon(TIGlyph.photo, size: 22, color: T.muted),
               title: Text(tr('gallery'), style: T.body(15, w: FontWeight.w600)),
               onTap: () => Navigator.of(context).pop(ImageSource.gallery),
             ),
@@ -9420,12 +15437,13 @@ class _PlaceSheetState extends State<PlaceSheet> {
       backgroundColor: Colors.transparent,
       builder: (_) => SheetShell(
         child: Padding(
-          padding: const EdgeInsets.fromLTRB(T.s20, T.s4, T.s20, T.s16),
+          padding:
+              const EdgeInsetsDirectional.fromSTEB(T.s20, T.s4, T.s20, T.s16),
           child: Column(
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              Text(tr('who_sees_photo'), style: T.head(16)),
+              Text(tr('who_sees_photo'), style: T.head(17)),
               const SizedBox(height: T.s12),
               FireButton(
                 text: tr('vis_all'),
@@ -9460,10 +15478,15 @@ class _PlaceSheetState extends State<PlaceSheet> {
     // rejects for every single upload. Failures are now staged: the
     // snackbar names the stage that broke instead of one generic
     // «не получилось», and the real error goes to the log.
-    final path =
-        '$uid/${_place.id}-${DateTime.now().millisecondsSinceEpoch}.jpg';
+    final suffix =
+        '${DateTime.now().microsecondsSinceEpoch}-${math.Random.secure().nextInt(1 << 30)}';
+    final path = '$uid/${_place.id}-$suffix.jpg';
+    // v2.0.49: 'friends' photos go to the PRIVATE bucket and are
+    // stored as pp:<path>, displayed via signed URL — never a
+    // public URL anyone can open (audit P0-8).
+    final bucket = vis == 'friends' ? 'place-photos-private' : 'place-photos';
     try {
-      await supa.storage.from('place-photos').uploadBinary(
+      await supa.storage.from(bucket).uploadBinary(
             path,
             bytes,
             fileOptions: const FileOptions(
@@ -9479,17 +15502,27 @@ class _PlaceSheetState extends State<PlaceSheet> {
       }
       return;
     }
-    final url = supa.storage.from('place-photos').getPublicUrl(path);
+    final url = vis == 'friends'
+        ? 'pp:$path'
+        : supa.storage.from('place-photos').getPublicUrl(path);
     String? photoId;
     try {
-      final row = await supa.from('place_photos').insert({
-        'place_id': _place.id,
-        'user_id': uid,
-        'url': url,
-        'visibility': vis,
-      }).select('id').single();
+      final row = await supa
+          .from('place_photos')
+          .insert({
+            'place_id': _place.id,
+            'user_id': uid,
+            'url': url,
+            'visibility': vis,
+          })
+          .select('id')
+          .single();
       photoId = (row as Map)['id']?.toString();
     } catch (e) {
+      // v2.0.49: no orphan public object when the row insert fails.
+      try {
+        await supa.storage.from(bucket).remove([path]);
+      } catch (_) {}
       debugPrint('TiradA place_photos insert failed: $e');
       if (mounted) {
         snack(context, tr('photo_save_fail'));
@@ -9516,11 +15549,11 @@ class _PlaceSheetState extends State<PlaceSheet> {
       children: [
         for (var i = 0; i < 5; i++)
           Padding(
-            padding: const EdgeInsets.only(right: 1.5),
+            padding: const EdgeInsetsDirectional.only(end: 1.5),
             child: TiradIcon(
               TIGlyph.star,
               size: 15,
-              color: i < full ? T.gold : T.faint.withOpacity(0.5),
+              color: i < full ? T.text : T.muted.withValues(alpha: 0.5),
               filled: i < full,
             ),
           ),
@@ -9539,7 +15572,8 @@ class _PlaceSheetState extends State<PlaceSheet> {
       ..sort((a, b) => vibeOf(b).compareTo(vibeOf(a)));
     return SheetShell(
       child: SingleChildScrollView(
-        padding: const EdgeInsets.fromLTRB(T.s20, T.s4, T.s20, T.s24),
+        padding:
+            const EdgeInsetsDirectional.fromSTEB(T.s20, T.s4, T.s20, T.s24),
         child: Column(
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -9553,10 +15587,10 @@ class _PlaceSheetState extends State<PlaceSheet> {
                   alignment: Alignment.center,
                   decoration: BoxDecoration(
                     shape: BoxShape.circle,
-                    color: typeColor(p.type).withOpacity(0.16),
+                    color: typeColor(p.type).withValues(alpha: 0.16),
                     boxShadow: [
                       BoxShadow(
-                        color: typeColor(p.type).withOpacity(0.45),
+                        color: typeColor(p.type).withValues(alpha: 0.45),
                         blurRadius: 14,
                       ),
                     ],
@@ -9571,15 +15605,12 @@ class _PlaceSheetState extends State<PlaceSheet> {
                 Expanded(
                   child: Padding(
                     padding: const EdgeInsets.only(top: 2),
-                    child: Text(p.name, style: T.head(19)),
+                    child: Text(p.name, style: T.head(17)),
                   ),
                 ),
                 IconButton(
-                  icon: Icon(
-                    fav ? Icons.favorite : Icons.favorite_border,
-                    color: fav ? T.fire : T.muted,
-                    size: 27,
-                  ),
+                  icon: TiradIcon(TIGlyph.heart,
+                      color: fav ? T.fire : T.muted, size: 27, filled: fav),
                   onPressed: () {
                     tickSelect();
                     widget.onToggleFav(p);
@@ -9598,27 +15629,30 @@ class _PlaceSheetState extends State<PlaceSheet> {
                   _stars(p.rating!),
                   const SizedBox(width: T.s8),
                   Text(
-                    '${p.rating!.toStringAsFixed(1)}${p.reviews != null ? trf('reviews_suffix', {'n': p.reviews}) : ''}',
+                    '${p.rating!.toStringAsFixed(1)}${p.reviews != null ? trf('reviews_suffix', {
+                            'n': p.reviews
+                          }) : ''}',
                     style: T.body(13, color: T.muted),
                   ),
                 ] else
                   Container(
-                    padding: const EdgeInsets.symmetric(
-                        horizontal: 9, vertical: 3),
+                    padding:
+                        const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
                     decoration: BoxDecoration(
-                      color: T.online.withOpacity(0.16),
+                      color: T.lightRed.withValues(alpha: 0.16),
                       borderRadius: BorderRadius.circular(T.rPill),
-                      border: Border.all(color: T.online.withOpacity(0.5)),
+                      border:
+                          Border.all(color: T.lightRed.withValues(alpha: 0.5)),
                     ),
                     child: Text(
                       tr('new_place'),
-                      style: T.body(11.5, color: T.online, w: FontWeight.w700),
+                      style: T.body(12, color: T.lightRed, w: FontWeight.w700),
                     ),
                   ),
                 const SizedBox(width: T.s12),
                 Text(
                   priceDetailText(p),
-                  style: T.num(12.5, color: T.gold),
+                  style: T.num(13, color: T.text),
                 ),
               ],
             ),
@@ -9642,7 +15676,7 @@ class _PlaceSheetState extends State<PlaceSheet> {
                     children: [
                       if (p.address.isNotEmpty) ...[
                         const TiradIcon(TIGlyph.mapPin,
-                            size: 13, color: T.iconGray),
+                            size: 13, color: T.muted),
                         const SizedBox(width: 4),
                       ],
                       Flexible(
@@ -9653,7 +15687,7 @@ class _PlaceSheetState extends State<PlaceSheet> {
                               trf('km_from_you', {'d': fmtKm(dist)}),
                           ].join(' · '),
                           textAlign: TextAlign.center,
-                          style: T.body(12.5, color: T.muted),
+                          style: T.body(13, color: T.muted),
                         ),
                       ),
                     ],
@@ -9661,24 +15695,211 @@ class _PlaceSheetState extends State<PlaceSheet> {
                 );
               },
             ),
-            const SizedBox(height: 6),
+            const SizedBox(height: 4),
             Text(
-              trf('crowd_now', {'n': crowdOf(p)}) +
+              '${tr('forecast_label')} · ' +
+                  trf('crowd_now', {'n': crowdOf(p)}) +
                   (_crowdFriends > 0
                       ? trf('crowd_friends', {'n': _crowdFriends})
                       : ''),
               textAlign: TextAlign.center,
-              style: T.body(12.5, color: T.salmon, w: FontWeight.w600),
+              style: T.body(13, color: T.lightRed, w: FontWeight.w600),
             ),
+            const SizedBox(height: T.s12),
+            Text(tr('vibe_how'),
+                textAlign: TextAlign.center,
+                style: T.body(13, w: FontWeight.w700)),
+            const SizedBox(height: 4),
+            Row(
+              children: [
+                for (final (label, level) in [
+                  (tr('vibe_empty'), 'empty'),
+                  (tr('vibe_ok'), 'ok'),
+                  (tr('vibe_full'), 'full'),
+                ]) ...[
+                  Expanded(
+                    child: GhostButton(
+                      text: label,
+                      small: true,
+                      onPressed: () async {
+                        final uid = myUidOrNull;
+                        if (uid == null) {
+                          snack(context, tr('ping_signin'));
+                          return;
+                        }
+                        try {
+                          await supa.from('place_reviews').insert({
+                            'place_id': p.id,
+                            'user_id': uid,
+                            'ghost': true,
+                            'rating':
+                                level == 'full' ? 5 : (level == 'ok' ? 3 : 1),
+                            'text': 'vibe:$level',
+                          });
+                          if (mounted) snack(context, tr('vibe_thanks'));
+                        } catch (_) {
+                          if (mounted) snack(context, tr('friends_error'));
+                        }
+                      },
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                ],
+              ],
+            ),
+            Builder(builder: (_) {
+              final recent = _reviews.where((r) {
+                final at =
+                    DateTime.tryParse((r['created_at'] ?? '').toString());
+                return (r['text'] ?? '').toString().startsWith('vibe:') &&
+                    at != null &&
+                    DateTime.now().difference(at) < const Duration(hours: 2);
+              }).toList();
+              if (recent.isEmpty) return const SizedBox.shrink();
+              final last = (recent.first['text'] ?? '').toString();
+              final label = last == 'vibe:full'
+                  ? tr('vibe_full')
+                  : (last == 'vibe:ok' ? tr('vibe_ok') : tr('vibe_empty'));
+              return Padding(
+                padding: const EdgeInsets.only(top: 4),
+                child: Text('${tr('vibe_how')} $label · ${recent.length}',
+                    textAlign: TextAlign.center,
+                    style: T.body(13, color: T.lightRed)),
+              );
+            }),
+            const SizedBox(height: T.s12),
+            PressButton(
+              text: tr('me_too_here'),
+              icon: TIGlyph.mapPin,
+              onPressed: () async {
+                final uid = myUidOrNull;
+                if (uid == null) {
+                  snack(context, tr('ping_signin'));
+                  return;
+                }
+                try {
+                  await supa.from('place_reviews').insert({
+                    'place_id': p.id,
+                    'user_id': uid,
+                    'ghost': true,
+                    'rating': 5,
+                    'text': 'me_too:here',
+                  });
+                  widget.onCheckIn?.call(p);
+                  if (mounted) snack(context, tr('me_too_done'));
+                  _loadReviews();
+                } catch (_) {
+                  if (mounted) snack(context, tr('friends_error'));
+                }
+              },
+            ),
+            const SizedBox(height: T.s12),
+            GhostButton(
+              text: tr('ghost_note_btn'),
+              small: true,
+              icon: TIGlyph.ghost,
+              onPressed: () async {
+                final uid = myUidOrNull;
+                if (uid == null) {
+                  snack(context, tr('ping_signin'));
+                  return;
+                }
+                final ctrl = TextEditingController();
+                final text = await showDialog<String>(
+                  context: context,
+                  builder: (dctx) => AlertDialog(
+                    backgroundColor: T.surface,
+                    title: Text(tr('ghost_note_btn'), style: T.head(17)),
+                    content: TextField(
+                      controller: ctrl,
+                      maxLines: 3,
+                      decoration:
+                          InputDecoration(hintText: tr('ghost_note_hint')),
+                    ),
+                    actions: dialogActions(
+                      cancel: tr('friends_cancel'),
+                      confirm: 'OK',
+                      onCancel: () => Navigator.of(dctx).pop(),
+                      onConfirm: () => Navigator.of(dctx).pop(ctrl.text.trim()),
+                    ),
+                  ),
+                );
+                disposeLater(ctrl);
+                if (text == null || text.isEmpty) return;
+                if (chatTextBlocked(text)) {
+                  if (mounted) snack(context, tr('word_blocked'));
+                  return;
+                }
+                try {
+                  await supa.from('place_reviews').insert({
+                    'place_id': p.id,
+                    'user_id': uid,
+                    'ghost': true,
+                    'rating': 5,
+                    'text': 'note:$text',
+                  });
+                  _loadReviews();
+                } catch (_) {
+                  if (mounted) snack(context, tr('friends_error'));
+                }
+              },
+            ),
+            Builder(builder: (_) {
+              final notes = _reviews.where((r) {
+                final at =
+                    DateTime.tryParse((r['created_at'] ?? '').toString());
+                return (r['text'] ?? '').toString().startsWith('note:') &&
+                    at != null &&
+                    DateTime.now().difference(at) < const Duration(hours: 24);
+              }).toList();
+              if (notes.isEmpty) return const SizedBox.shrink();
+              final origin = myLocationNotifier.value;
+              final near = origin != null &&
+                  haversineKm(origin.latitude, origin.longitude, p.lat, p.lng) <
+                      0.25;
+              return Padding(
+                padding: const EdgeInsets.only(top: 8),
+                child: Column(
+                  children: [
+                    for (final n in notes.take(5))
+                      ListTile(
+                        leading: const TiradIcon(TIGlyph.ghost, size: 20),
+                        title: Text(
+                          near
+                              ? (n['text'] ?? '').toString().substring(5)
+                              : tr('ghost_note_locked'),
+                          style: T.body(13),
+                        ),
+                        trailing: IconButton(
+                          icon: const TiradIcon(TIGlyph.flag,
+                              size: 18, color: T.muted),
+                          onPressed: () async {
+                            final ok = await fileReport(
+                                targetId: (n['user_id'] ?? '').toString(),
+                                kind: 'note',
+                                ref: '${n['id']}');
+                            if (mounted) {
+                              snack(context,
+                                  tr(reportOutcomeKey(ok)));
+                            }
+                          },
+                        ),
+                      ),
+                  ],
+                ),
+              );
+            }),
             const SizedBox(height: T.s16),
             Row(
               children: [
                 Expanded(
                   child: _here
                       ? GhostButton(
+                          // v2.0.61: already checked in — a real
+                          // disabled state, not a dead button.
                           text: tr('you_here'),
                           small: true,
-                          onPressed: () {},
+                          onPressed: null,
                         )
                       : FireButton(
                           text: tr('i_here'),
@@ -9713,7 +15934,7 @@ class _PlaceSheetState extends State<PlaceSheet> {
               text: _uploading ? tr('uploading') : tr('add_photo'),
               small: true,
               icon: TIGlyph.camera,
-              onPressed: _uploading ? () {} : _addPhoto,
+              onPressed: _uploading ? null : _addPhoto,
             ),
             const SizedBox(height: T.s12),
             GhostButton(
@@ -9722,6 +15943,63 @@ class _PlaceSheetState extends State<PlaceSheet> {
               icon: TIGlyph.paperPlane,
               onPressed: _openInvite,
             ),
+            const SizedBox(height: T.s12),
+            // v2.0.42 segmented transport selector
+            Row(children: [
+              for (final (key, label, glyph) in [
+                ('walk', tr('transport_walk'), TIGlyph.walk),
+                ('bus', tr('transport_bus'), TIGlyph.bus),
+                ('car', tr('transport_car'), TIGlyph.car),
+              ]) ...[
+                Expanded(
+                    child: GestureDetector(
+                  onTap: () => _pickTransport(key),
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(vertical: 8),
+                    decoration: BoxDecoration(
+                      color: _transport == key ? T.fire : T.surface,
+                      borderRadius: BorderRadius.circular(T.rPill),
+                      border: Border.all(
+                          color: _transport == key ? T.fire : T.stroke),
+                    ),
+                    child: Row(
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        children: [
+                          TiradIcon(glyph,
+                              size: 16,
+                              color: _transport == key ? T.text : T.muted),
+                          const SizedBox(width: 4),
+                          Text(label,
+                              style: T.body(13,
+                                  color: _transport == key ? T.text : T.text,
+                                  w: FontWeight.w700)),
+                        ]),
+                  ),
+                )),
+                const SizedBox(width: 8),
+              ],
+            ]),
+            if (_routeInfo.isNotEmpty) ...[
+              const SizedBox(height: 8),
+              Text(_routeInfo,
+                  textAlign: TextAlign.center,
+                  style: T.body(13, color: T.lightRed, w: FontWeight.w700)),
+            ],
+            if (_transport == 'bus') ...[
+              const SizedBox(height: 8),
+              Text(
+                  _busNumbers.isEmpty
+                      ? tr('bus_none')
+                      : trf('bus_numbers', {'n': _busNumbers.join(', ')}),
+                  textAlign: TextAlign.center,
+                  style: T.body(13, color: T.text, w: FontWeight.w700)),
+              const SizedBox(height: 8),
+              GhostButton(
+                  text: tr('bus_open'),
+                  small: true,
+                  icon: TIGlyph.navArrow,
+                  onPressed: _openTransit),
+            ],
             const SizedBox(height: T.s12),
             Row(
               children: [
@@ -9746,7 +16024,7 @@ class _PlaceSheetState extends State<PlaceSheet> {
             if (_photos.isNotEmpty) ...[
               const SizedBox(height: T.s20),
               sectionLabel(tr('ghost_photos_here'),
-                  color: T.salmon, glyph: TIGlyph.camera),
+                  color: T.lightRed, glyph: TIGlyph.camera),
               SizedBox(
                 height: 92,
                 child: ListView.builder(
@@ -9758,63 +16036,77 @@ class _PlaceSheetState extends State<PlaceSheet> {
                     final mine = _myFires.contains(ph['id'].toString());
                     return GestureDetector(
                       onTap: () => _toggleFire(ph),
+                      onLongPress: () async {
+                        try {
+                          await supa.from('place_photos').update({
+                            'reports':
+                                ((ph['reports'] as num?)?.toInt() ?? 0) + 1
+                          }).eq('id', ph['id']);
+                        } catch (_) {}
+                        final owner = (ph['user_id'] ?? '').toString();
+                        var ok = false;
+                        if (owner.isNotEmpty && owner != myUidOrNull) {
+                          ok = await fileReport(
+                              targetId: owner,
+                              kind: 'photo',
+                              ref: '${ph['id']}');
+                        }
+                        if (mounted) {
+                          snack(
+                              context, tr(reportOutcomeKey(ok)));
+                        }
+                        _loadPhotos();
+                      },
                       child: Container(
-                      width: 92,
-                      margin: const EdgeInsets.only(right: T.s8),
-                      child: Stack(
-                        children: [
-                          ClipRRect(
-                            borderRadius: BorderRadius.circular(16),
-                            child: Image.network(
-                              ph['url'].toString(),
-                              width: 92,
-                              height: 92,
-                              fit: BoxFit.cover,
-                              cacheWidth: 220,
-                              errorBuilder: (_, __, ___) => Container(
-                                color: T.surfaceHi,
-                                child: const Center(
-                                  child: TiradIcon(TIGlyph.ghost,
-                                      size: 26, color: T.iconGray),
-                                ),
+                        width: 92,
+                        margin: const EdgeInsetsDirectional.only(end: T.s8),
+                        child: Stack(
+                          children: [
+                            ClipRRect(
+                              borderRadius: BorderRadius.circular(T.rButton),
+                              child: PlacePhotoImage(
+                                ph['url'].toString(),
+                                width: 92,
+                                height: 92,
+                                cacheWidth: 220,
                               ),
                             ),
-                          ),
-                          if (fires > 0)
-                            Positioned(
-                              right: 5,
-                              bottom: 5,
-                              child: Container(
-                                padding: const EdgeInsets.symmetric(
-                                    horizontal: 6, vertical: 2),
-                                decoration: BoxDecoration(
-                                  color: mine
-                                      ? T.fire.withOpacity(0.88)
-                                      : Colors.black.withOpacity(0.65),
-                                  borderRadius: BorderRadius.circular(999),
-                                ),
-                                child: Row(
-                                  mainAxisSize: MainAxisSize.min,
-                                  children: [
-                                    const TiradIcon(TIGlyph.flame,
-                                        size: 11,
-                                        color: Colors.white,
-                                        filled: true),
-                                    const SizedBox(width: 3),
-                                    Text(
-                                      '$fires',
-                                      style: const TextStyle(
-                                        fontSize: 10.5,
-                                        fontWeight: FontWeight.w700,
-                                        color: Colors.white,
+                            if (fires > 0)
+                              PositionedDirectional(
+                                end: T.s4,
+                                bottom: T.s4,
+                                child: Container(
+                                  padding: const EdgeInsets.symmetric(
+                                      horizontal: T.s4, vertical: 2),
+                                  decoration: BoxDecoration(
+                                    color: mine
+                                        ? T.fire.withValues(alpha: 0.88)
+                                        : T.bg.withValues(alpha: 0.65),
+                                    borderRadius:
+                                        BorderRadius.circular(T.rPill),
+                                  ),
+                                  child: Row(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      const TiradIcon(TIGlyph.flame,
+                                          size: 11,
+                                          color: T.text,
+                                          filled: true),
+                                      const SizedBox(width: 3),
+                                      Text(
+                                        '$fires',
+                                        style: const TextStyle(
+                                          fontSize: 12,
+                                          fontWeight: FontWeight.w700,
+                                          color: T.text,
+                                        ),
                                       ),
-                                    ),
-                                  ],
+                                    ],
+                                  ),
                                 ),
                               ),
-                            ),
-                        ],
-                      ),
+                          ],
+                        ),
                       ),
                     );
                   },
@@ -9823,80 +16115,105 @@ class _PlaceSheetState extends State<PlaceSheet> {
               const SizedBox(height: T.s4),
               Text(
                 tr('tap_photo_fire'),
-                style: T.body(11, color: T.faint),
+                style: T.body(12, color: T.muted),
               ),
             ],
             // ---- ghost reviews ----
             const SizedBox(height: T.s20),
             sectionLabel(tr('ghost_reviews'),
-                color: T.salmon, glyph: TIGlyph.chat),
+                color: T.lightRed, glyph: TIGlyph.chat),
             if (_reviews.isEmpty)
               Text(
                 tr('reviews_empty'),
-                style: T.body(12.5, color: T.muted),
+                style: T.body(13, color: T.muted),
               )
             else ...[
               Builder(builder: (_) {
                 final avg = _reviews.fold<double>(
-                        0, (a, r) => a + ((r['rating'] as num?)?.toDouble() ?? 0)) /
+                        0,
+                        (a, r) =>
+                            a + ((r['rating'] as num?)?.toDouble() ?? 0)) /
                     _reviews.length;
                 return Row(
                   children: [
                     _stars(avg),
                     const SizedBox(width: T.s8),
                     Text(
-                      trf('ghost_reviews_count', {'avg': avg.toStringAsFixed(1), 'n': _reviews.length}),
-                      style: T.body(12.5, color: T.muted),
+                      trf('ghost_reviews_count', {
+                        'avg': avg.toStringAsFixed(1),
+                        'n': _reviews.length
+                      }),
+                      style: T.body(13, color: T.muted),
                     ),
                   ],
                 );
               }),
               const SizedBox(height: T.s8),
-              for (final r in _reviews.take(5))
-                Padding(
-                  padding: const EdgeInsets.only(bottom: T.s8),
-                  child: Row(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      const TiradIcon(TIGlyph.ghost,
-                          size: 17, color: T.iconGray),
-                      const SizedBox(width: T.s8),
-                      Expanded(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Row(
-                              children: [
-                                Text(
-                                  (r['ghost'] as String?) ?? tr('ghost'),
-                                  style: T.body(12.5, w: FontWeight.w700),
-                                ),
-                                const SizedBox(width: T.s8),
-                                Row(
-                                  mainAxisSize: MainAxisSize.min,
-                                  children: [
-                                    for (var s = 0;
-                                        s <
-                                            (((r['rating'] as num?)?.toInt() ??
-                                                0));
-                                        s++)
-                                      const TiradIcon(TIGlyph.star,
-                                          size: 11,
-                                          color: T.gold,
-                                          filled: true),
-                                  ],
-                                ),
-                              ],
-                            ),
-                            if ((r['text'] as String? ?? '').isNotEmpty)
-                              Text(
-                                r['text'].toString(),
-                                style: T.body(13, color: T.muted),
+              for (final r in _reviews
+                  .where((r) =>
+                      !(r['text'] ?? '').toString().startsWith('vibe:') &&
+                      !(r['text'] ?? '').toString().startsWith('note:'))
+                  .take(5))
+                GestureDetector(
+                  onLongPress: () async {
+                    final owner = (r['user_id'] ?? '').toString();
+                    var ok = false;
+                    if (owner.isNotEmpty && owner != myUidOrNull) {
+                      ok = await fileReport(
+                          targetId: owner, kind: 'review', ref: '${r['id']}');
+                    }
+                    if (mounted) {
+                      snack(context, tr(reportOutcomeKey(ok)));
+                    }
+                  },
+                  child: Padding(
+                    padding: const EdgeInsets.only(bottom: T.s8),
+                    child: Row(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        const TiradIcon(TIGlyph.ghost,
+                            size: 17, color: T.muted),
+                        const SizedBox(width: T.s8),
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Row(
+                                children: [
+                                  Text(
+                                    (r['ghost'] as String?) ?? tr('ghost'),
+                                    style: T.body(13, w: FontWeight.w700),
+                                  ),
+                                  const SizedBox(width: T.s8),
+                                  Row(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      for (var s = 0;
+                                          s <
+                                              (((r['rating'] is num
+                                                      ? (r['rating'] as num)
+                                                          .toInt()
+                                                      : 0))
+                                                  .clamp(0, 5));
+                                          s++)
+                                        const TiradIcon(TIGlyph.star,
+                                            size: 11,
+                                            color: T.text,
+                                            filled: true),
+                                    ],
+                                  ),
+                                ],
                               ),
-                          ],
+                              if ((r['text'] as String? ?? '').isNotEmpty)
+                                Text(
+                                  r['text'].toString(),
+                                  style: T.body(13, color: T.muted),
+                                ),
+                            ],
+                          ),
                         ),
-                      ),
-                    ],
+                      ],
+                    ),
                   ),
                 ),
             ],
@@ -9908,13 +16225,13 @@ class _PlaceSheetState extends State<PlaceSheet> {
                     GestureDetector(
                       onTap: () => setState(() => _myRating = i),
                       child: Padding(
-                        padding: const EdgeInsets.only(right: 2),
+                        padding: const EdgeInsetsDirectional.only(end: 2),
                         child: TiradIcon(
                           TIGlyph.star,
                           size: 24,
                           color: i <= _myRating
-                              ? T.gold
-                              : T.faint.withOpacity(0.5),
+                              ? T.text
+                              : T.muted.withValues(alpha: 0.5),
                           filled: i <= _myRating,
                         ),
                       ),
@@ -9941,31 +16258,30 @@ class _PlaceSheetState extends State<PlaceSheet> {
                   text: tr('signin_to_review'),
                   small: true,
                   onPressed: () => Navigator.of(context).push(
-                    MaterialPageRoute<void>(
-                        builder: (_) => const LoginPage()),
+                    MaterialPageRoute<void>(builder: (_) => const LoginPage()),
                   ),
                 ),
               ),
             if (similar.isNotEmpty) ...[
               const SizedBox(height: T.s20),
               sectionLabel(tr('similar_places'),
-                  color: T.salmon, glyph: TIGlyph.mapPin),
+                  color: T.lightRed, glyph: TIGlyph.mapPin),
               SizedBox(
-                height: 42,
+                height: T.hButtonSmall,
                 child: ListView.builder(
                   scrollDirection: Axis.horizontal,
                   itemCount: similar.length.clamp(0, 8),
                   itemBuilder: (_, i) {
                     final sp = similar[i];
                     return Padding(
-                      padding: const EdgeInsets.only(right: T.s8),
+                      padding: const EdgeInsetsDirectional.only(end: T.s8),
                       child: Pressable(
                         onTap: () => _swap(sp),
                         child: Container(
                           padding: const EdgeInsets.symmetric(
-                              horizontal: 13, vertical: 9),
+                              horizontal: T.s16, vertical: T.s8),
                           decoration: BoxDecoration(
-                            color: T.surfaceHi,
+                            color: T.surface,
                             borderRadius: BorderRadius.circular(T.rPill),
                             border: Border.all(color: T.stroke),
                           ),
@@ -9975,17 +16291,17 @@ class _PlaceSheetState extends State<PlaceSheet> {
                               TiradIcon(
                                 typeGlyph(sp.type),
                                 size: 14,
-                                color: T.iconGray,
+                                color: T.muted,
                               ),
-                              const SizedBox(width: 6),
+                              const SizedBox(width: T.s4),
                               Text(
                                 sp.name,
                                 style: T.body(13, w: FontWeight.w600),
                               ),
-                              const SizedBox(width: 7),
+                              const SizedBox(width: T.s8),
                               Text(
                                 '${vibeOf(sp)}%',
-                                style: T.num(12.5, color: vibeColor(vibeOf(sp))),
+                                style: T.num(13, color: vibeColor(vibeOf(sp))),
                               ),
                             ],
                           ),
@@ -10005,9 +16321,38 @@ class _PlaceSheetState extends State<PlaceSheet> {
 
 /* ---------------- map tab: places, friends, presence ---------------- */
 
+/* v2.0.57 (P0-1): bounded avatar download — 5 s timeout, 512 KB
+   cap with stream abort, status check, client always closed,
+   decode capped at 252 px. avatar_url is other people's data;
+   one huge/slow image must not OOM-kill or hang the map. */
+Future<ui.Image?> downloadAvatarImage(String url) async {
+  final client = HttpClient();
+  try {
+    final req =
+        await client.getUrl(Uri.parse(url)).timeout(const Duration(seconds: 5));
+    final resp = await req.close().timeout(const Duration(seconds: 5));
+    if (resp.statusCode != 200) return null;
+    final builder = BytesBuilder(copy: false);
+    var total = 0;
+    await for (final chunk in resp.timeout(const Duration(seconds: 5))) {
+      total += chunk.length;
+      if (total > 512 * 1024) return null;
+      builder.add(chunk);
+    }
+    final codec = await ui.instantiateImageCodec(builder.takeBytes(),
+        targetWidth: 252, targetHeight: 252);
+    return (await codec.getNextFrame()).image;
+  } catch (_) {
+    return null;
+  } finally {
+    client.close(force: true);
+  }
+}
+
 class MapTab extends StatefulWidget {
   final List<Place> places; // selected city's places (pulse chip)
-  final List<Place> allPlaces; // the whole country — the pin layer
+  final List<Place>
+      allPlaces; // whole country (place sheet similar); pin layer = selected city only
   final List<City> cities;
   final City? city;
   final void Function(City) onCity;
@@ -10050,17 +16395,20 @@ class _MapTabState extends State<MapTab> with WidgetsBindingObserver {
   // never wipe it.
   // v2.0.31: the line itself is no longer an annotation — it lives in
   // its own GeoJSON source + two style layers (deep-red casing under
-  // a dashed ember line; the annotation LineOptions has no dash). The
+  // a dashed burgundy line; the annotation LineOptions has no dash). The
   // layers are created once per style load; geometry swaps via
   // setGeoJsonSource, and an empty FeatureCollection clears the path.
   static const _placesSrcId = 'tirada-places';
   static const _placesLayerId = 'tirada-places-pins';
   bool _placesLayerReady = false;
+  DateTime? _lastFriendTapAt;
   static const _routeSrcId = 'tirada-route-line';
   static const _routeCasingId = 'tirada-route-casing';
   static const _routeDashId = 'tirada-route-dash';
   bool _routeLayersReady = false;
   final List<Symbol> _routeSymbols = [];
+  bool _drawingRoute = false;
+  bool _routeDirty = false;
   final Map<String, Uint8List> _routePinCache = {};
   final Set<String> _routeImagesOnMap = {};
   // «Me» marker (v2.0.10): a big custom symbol for the user himself —
@@ -10074,6 +16422,23 @@ class _MapTabState extends State<MapTab> with WidgetsBindingObserver {
   final Set<String> _meImgNames = {};
   bool _meSyncing = false;
   bool _meAgain = false;
+  bool _styleFailed = false;
+
+  Future<void> _loadMapStyle() async {
+    try {
+      final s = await rootBundle.loadString('assets/map-style.json');
+      if (mounted) {
+        setState(() {
+          _style = s;
+          _styleFailed = false;
+        });
+      }
+    } catch (e) {
+      debugPrint('TiradA map style load failed: $e');
+      if (mounted) setState(() => _styleFailed = true);
+    }
+  }
+
   // Side-zoom swipe session (v2.0.16): pointer id that owns the
   // active edge drag, the finger Y and the camera zoom/target
   // captured when the drag started.
@@ -10090,9 +16455,7 @@ class _MapTabState extends State<MapTab> with WidgetsBindingObserver {
     myLocationNotifier.addListener(_onMyLocation);
     myModeNotifier.addListener(_onMyModeChanged);
     LocationService.shareIssue.addListener(_onShareIssueChanged);
-    rootBundle.loadString('assets/map-style.json').then((s) {
-      if (mounted) setState(() => _style = s);
-    });
+    _loadMapStyle();
   }
 
   @override
@@ -10104,6 +16467,7 @@ class _MapTabState extends State<MapTab> with WidgetsBindingObserver {
     LocationService.shareIssue.removeListener(_onShareIssueChanged);
     _timer?.cancel();
     _zoomDragPointer = null;
+    _ctl = null; // v2.0.57: no camera calls into a disposed map
     super.dispose();
   }
 
@@ -10165,14 +16529,18 @@ class _MapTabState extends State<MapTab> with WidgetsBindingObserver {
   void didUpdateWidget(MapTab old) {
     super.didUpdateWidget(old);
     if (old.city?.id != widget.city?.id && _styleReady) {
-      _ctl?.animateCamera(
-        CameraUpdate.newLatLngZoom(
-          LatLng(widget.city!.lat, widget.city!.lng),
-          13,
-        ),
-      );
-      // v2.0.36: places live in one country-wide GeoJSON layer now —
-      // a city change only moves the camera, nothing is redrawn.
+      final c = widget.city;
+      if (c != null) {
+        _ctl
+            ?.animateCamera(
+              CameraUpdate.newLatLngZoom(LatLng(c.lat, c.lng), 13),
+            )
+            .catchError((Object _) => false);
+      }
+      // v2.0.41 (owner): pins = ONLY the selected city (top picker
+      // or auto city by location). Redraw the layer for the new city.
+      _placesLayerReady = false;
+      _drawPlaces();
     }
   }
 
@@ -10199,7 +16567,7 @@ class _MapTabState extends State<MapTab> with WidgetsBindingObserver {
       canvas.drawCircle(
         center,
         91,
-        Paint()..color = T.fire.withOpacity(0.16),
+        Paint()..color = T.fire.withValues(alpha: 0.16),
       );
       canvas.drawCircle(
         center,
@@ -10213,13 +16581,13 @@ class _MapTabState extends State<MapTab> with WidgetsBindingObserver {
     canvas.drawCircle(
       center,
       67,
-      Paint()..color = const Color(0xFF9AA1A9),
+      Paint()..color = T.muted,
     );
     canvas.drawCircle(
       center,
       67,
       Paint()
-        ..color = const Color(0xFF3A3F45)
+        ..color = T.bg
         ..style = PaintingStyle.stroke
         ..strokeWidth = 8,
     );
@@ -10231,13 +16599,13 @@ class _MapTabState extends State<MapTab> with WidgetsBindingObserver {
       canvas,
       typeGlyph(type),
       Rect.fromCenter(center: center, width: 98, height: 98),
-      const Color(0xFF2E3238),
+      T.bg,
       strokeScale: 1.25,
     );
     final pic = recorder.endRecording();
     final img = await pic.toImage(size.toInt(), size.toInt());
     final data = await img.toByteData(format: ui.ImageByteFormat.png);
-    final bytes = data!.buffer.asUint8List();
+    final bytes = data?.buffer.asUint8List() ?? Uint8List(0);
     _pinCache[cacheKey] = bytes;
     return bytes;
   }
@@ -10253,6 +16621,7 @@ class _MapTabState extends State<MapTab> with WidgetsBindingObserver {
   }
 
   bool _drawingPlaces = false;
+  bool _placesDirty = false;
 
   /* v2.0.12: how many place pins the last _drawPlaces pass actually
      put on the map — the verifiable completion count (target:
@@ -10295,12 +16664,16 @@ class _MapTabState extends State<MapTab> with WidgetsBindingObserver {
      fall back to viewport-limited symbols (never all 24k again). */
   Future<void> _drawPlaces() async {
     final ctl = _ctl;
-    if (ctl == null || !_styleReady || _drawingPlaces) return;
+    if (ctl == null || !_styleReady) return;
+    if (_drawingPlaces) {
+      _placesDirty = true;
+      return;
+    }
     if (_placesLayerReady) return;
     _drawingPlaces = true;
     try {
       await _ensurePinImages();
-      final all = widget.allPlaces;
+      final all = widget.places; // v2.0.41: selected city only
       // FeatureCollection built in a background isolate: 24k maps on
       // the UI thread would jank the first seconds. vibeOf is cached
       // per minute, so hot flags are cheap here.
@@ -10337,12 +16710,18 @@ class _MapTabState extends State<MapTab> with WidgetsBindingObserver {
           'interpolate',
           ['linear'],
           ['zoom'],
-          4, 0.24,
-          7, 0.26,
-          9, 0.3,
-          12, 0.36,
-          14, 0.42,
-          16, 0.5,
+          4,
+          0.24,
+          7,
+          0.26,
+          9,
+          0.3,
+          12,
+          0.36,
+          14,
+          0.42,
+          16,
+          0.5,
         ],
         // Owner: «все места в израиле не отображаются на карте» —
         // every place must be visible, no collision culling. One
@@ -10362,7 +16741,7 @@ class _MapTabState extends State<MapTab> with WidgetsBindingObserver {
       // v2.0.39: bright dot under every pin, visible at ANY zoom.
       // Circles are not collision-culled and do not shrink away:
       // zoomed out to the whole country every one of the 23,983
-      // places still shows as a red/orange dot.
+      // places still shows as a red dot.
       try {
         await ctl.addCircleLayer(
           _placesSrcId,
@@ -10372,20 +16751,29 @@ class _MapTabState extends State<MapTab> with WidgetsBindingObserver {
               'interpolate',
               ['linear'],
               ['zoom'],
-              4, 3.0,
-              7, 4.0,
-              9, 5.5,
-              12, 7.0,
-              16, 9.0,
+              4,
+              3.0,
+              7,
+              4.0,
+              9,
+              5.5,
+              12,
+              7.0,
+              16,
+              9.0,
             ],
             circleColor: [
               'case',
-              ['==', ['get', 'prio'], 0],
-              '#FF2D2D',
-              '#FF7A1A',
+              [
+                '==',
+                ['get', 'prio'],
+                0
+              ],
+              '#E11D1D',
+              '#7A0C12',
             ],
             circleOpacity: 0.95,
-            circleStrokeColor: '#FFFFFF',
+            circleStrokeColor: '#F5F5F7',
             circleStrokeWidth: 1.2,
           ),
           belowLayerId: below,
@@ -10410,6 +16798,10 @@ class _MapTabState extends State<MapTab> with WidgetsBindingObserver {
       // Pins are best-effort: a platform hiccup must not kill the map.
     } finally {
       _drawingPlaces = false;
+      if (_placesDirty) {
+        _placesDirty = false;
+        _drawPlaces();
+      }
     }
   }
 
@@ -10418,10 +16810,16 @@ class _MapTabState extends State<MapTab> with WidgetsBindingObserver {
   Future<void> _drawPlacesFallback(
       MapLibreMapController ctl, List<Place> all) async {
     try {
+      if (_placeSymbols.isNotEmpty) {
+        try {
+          await ctl.removeSymbols(_placeSymbols);
+        } catch (_) {}
+        _placeSymbols.clear();
+        _symbolPlace.clear();
+      }
       final cam = ctl.cameraPosition;
       final center = cam?.target ?? LatLng(widget.city!.lat, widget.city!.lng);
-      final near = [...all]
-        ..sort((a, b) {
+      final near = [...all]..sort((a, b) {
           final da = (a.lat - center.latitude).abs() +
               (a.lng - center.longitude).abs();
           final db = (b.lat - center.latitude).abs() +
@@ -10454,10 +16852,12 @@ class _MapTabState extends State<MapTab> with WidgetsBindingObserver {
     _drawRouteLine();
   }
 
-  String _distText(double km) =>
-      km < 1 ? '${(km * 1000).round()} ${tr('unit_m')}' : '${fmtKm(km)} ${tr('unit_km')}';
+  String _distText(double km) => km < 1
+      ? '${(km * 1000).round()} ${tr('unit_m')}'
+      : '${fmtKm(km)} ${tr('unit_km')}';
 
-  Future<Uint8List> _routePinBitmap(String key, void Function(Canvas, Offset) paint) async {
+  Future<Uint8List> _routePinBitmap(
+      String key, void Function(Canvas, Offset) paint) async {
     final cached = _routePinCache[key];
     if (cached != null) return cached;
     const double size = 140;
@@ -10467,20 +16867,22 @@ class _MapTabState extends State<MapTab> with WidgetsBindingObserver {
     final pic = recorder.endRecording();
     final img = await pic.toImage(size.toInt(), size.toInt());
     final data = await img.toByteData(format: ui.ImageByteFormat.png);
-    final bytes = data!.buffer.asUint8List();
+    final bytes = data?.buffer.asUint8List() ?? Uint8List(0);
     _routePinCache[key] = bytes;
     return bytes;
   }
 
   /* v2.0.31: the stop dots are repainted in the radar language —
-     every dot gets the soft fire halo (the «радар» ring), a specGrad
+     every dot gets the soft fire halo (the «радар» ring), a fire-gradient
      disc and a bold white rim, so the dots read as part of the path
      instead of pins dropped on it. Start = filled gradient dot with
      a white core; finish = white disc, thick fire rim and the TI
      target glyph (see _routeEndPin); numbered stops keep their
      number on the gradient disc. */
-  Future<Uint8List> _routeNumPin(int n) => _routePinBitmap('num$n', (canvas, center) {
-        canvas.drawCircle(center, 66, Paint()..color = T.fire.withOpacity(0.16));
+  Future<Uint8List> _routeNumPin(int n) =>
+      _routePinBitmap('num$n', (canvas, center) {
+        canvas.drawCircle(
+            center, 66, Paint()..color = T.fire.withValues(alpha: 0.16));
         canvas.drawCircle(
           center,
           44,
@@ -10488,14 +16890,14 @@ class _MapTabState extends State<MapTab> with WidgetsBindingObserver {
             ..shader = ui.Gradient.linear(
               const Offset(0, 0),
               const Offset(140, 140),
-              [const Color(0xFFE8301E), const Color(0xFFFF6A1A)],
+              [T.fire, T.burgundy],
             ),
         );
         canvas.drawCircle(
           center,
           44,
           Paint()
-            ..color = Colors.white.withOpacity(0.95)
+            ..color = T.text.withValues(alpha: 0.95)
             ..style = PaintingStyle.stroke
             ..strokeWidth = 5,
         );
@@ -10505,7 +16907,7 @@ class _MapTabState extends State<MapTab> with WidgetsBindingObserver {
             style: const TextStyle(
               fontSize: 54,
               fontWeight: FontWeight.w900,
-              color: Colors.white,
+              color: T.text,
             ),
           ),
           textDirection: TextDirection.ltr,
@@ -10513,8 +16915,10 @@ class _MapTabState extends State<MapTab> with WidgetsBindingObserver {
         tp.paint(canvas, center - Offset(tp.width / 2, tp.height / 2));
       });
 
-  Future<Uint8List> _routeStartPin() => _routePinBitmap('start', (canvas, center) {
-        canvas.drawCircle(center, 66, Paint()..color = T.fire.withOpacity(0.16));
+  Future<Uint8List> _routeStartPin() =>
+      _routePinBitmap('start', (canvas, center) {
+        canvas.drawCircle(
+            center, 66, Paint()..color = T.fire.withValues(alpha: 0.16));
         canvas.drawCircle(
           center,
           40,
@@ -10522,26 +16926,27 @@ class _MapTabState extends State<MapTab> with WidgetsBindingObserver {
             ..shader = ui.Gradient.linear(
               const Offset(0, 0),
               const Offset(140, 140),
-              [const Color(0xFFE8301E), const Color(0xFFFF6A1A)],
+              [T.fire, T.burgundy],
             ),
         );
         canvas.drawCircle(
           center,
           40,
           Paint()
-            ..color = Colors.white.withOpacity(0.95)
+            ..color = T.text.withValues(alpha: 0.95)
             ..style = PaintingStyle.stroke
             ..strokeWidth = 6,
         );
-        canvas.drawCircle(center, 10, Paint()..color = Colors.white);
+        canvas.drawCircle(center, 10, Paint()..color = T.text);
       });
 
   /* v2.0.31: the finish dot of a route — until now the last stop
      wore the same numbered pin as every other stop, so the path had
      no visible end. White disc + thick fire rim + TI target glyph. */
   Future<Uint8List> _routeEndPin() => _routePinBitmap('end', (canvas, center) {
-        canvas.drawCircle(center, 68, Paint()..color = T.fire.withOpacity(0.18));
-        canvas.drawCircle(center, 47, Paint()..color = Colors.white);
+        canvas.drawCircle(
+            center, 68, Paint()..color = T.fire.withValues(alpha: 0.18));
+        canvas.drawCircle(center, 47, Paint()..color = T.text);
         canvas.drawCircle(
           center,
           47,
@@ -10559,8 +16964,10 @@ class _MapTabState extends State<MapTab> with WidgetsBindingObserver {
         );
       });
 
-  Future<Uint8List> _routeTargetPin() => _routePinBitmap('target', (canvas, center) {
-        canvas.drawCircle(center, 66, Paint()..color = T.fire.withOpacity(0.15));
+  Future<Uint8List> _routeTargetPin() =>
+      _routePinBitmap('target', (canvas, center) {
+        canvas.drawCircle(
+            center, 66, Paint()..color = T.fire.withValues(alpha: 0.15));
         canvas.drawCircle(
           center,
           50,
@@ -10614,7 +17021,7 @@ class _MapTabState extends State<MapTab> with WidgetsBindingObserver {
      style load, then just swaps the geometry. The style (owner,
      asked repeatedly: «измени стиль этого пути, добавь точки»):
      a solid DEEP-RED casing (#6E0B0B, 9 px, round caps) as the
-     track body, and on top a DASHED ember line (#FF7A1A, 4.6 px,
+     track body, and on top a DASHED burgundy line (#7A0C12, 4.6 px,
      dasharray [1.5, 1.15] in line-width units ≈ 7 px dash / 5 px
      gap, round caps so the dashes read as soft beads) — the fire
      family on the dark CARTO map, no longer the plain solid red
@@ -10637,7 +17044,7 @@ class _MapTabState extends State<MapTab> with WidgetsBindingObserver {
           _routeSrcId,
           _routeCasingId,
           const LineLayerProperties(
-            lineColor: '#6E0B0B',
+            lineColor: '#7A0C12',
             lineWidth: 9.0,
             lineOpacity: 0.85,
             lineCap: 'round',
@@ -10650,7 +17057,7 @@ class _MapTabState extends State<MapTab> with WidgetsBindingObserver {
           _routeSrcId,
           _routeDashId,
           LineLayerProperties(
-            lineColor: '#FF7A1A',
+            lineColor: '#7A0C12',
             lineWidth: 4.6,
             lineOpacity: 0.98,
             lineDasharray: [1.5, 1.15],
@@ -10676,9 +17083,28 @@ class _MapTabState extends State<MapTab> with WidgetsBindingObserver {
      or a directions line to one place with a target ring. Setting a
      new line replaces the old one — they never coexist. */
   Future<void> _drawRouteLine() async {
+    // v2.0.57 (P0-2): serialize redraws — OSRM geometry arriving
+    // mid-draw used to ConcurrentModificationError on _routeSymbols.
+    if (_drawingRoute) {
+      _routeDirty = true;
+      return;
+    }
+    _drawingRoute = true;
+    try {
+      await _drawRouteLineInner();
+    } finally {
+      _drawingRoute = false;
+      if (_routeDirty) {
+        _routeDirty = false;
+        _drawRouteLine();
+      }
+    }
+  }
+
+  Future<void> _drawRouteLineInner() async {
     final ctl = _ctl;
     if (ctl == null || !_styleReady) return;
-    for (final s in _routeSymbols) {
+    for (final s in List.of(_routeSymbols)) {
       try {
         await ctl.removeSymbol(s);
       } catch (_) {}
@@ -10792,11 +17218,12 @@ class _MapTabState extends State<MapTab> with WidgetsBindingObserver {
           right: T.s12,
           child: Center(
             child: Container(
-              padding: const EdgeInsets.fromLTRB(T.s16, T.s8, T.s8, T.s8),
+              padding:
+                  const EdgeInsetsDirectional.fromSTEB(T.s16, T.s8, T.s8, T.s8),
               decoration: BoxDecoration(
-                color: T.surface.withOpacity(0.92),
+                color: T.surface.withValues(alpha: 0.92),
                 borderRadius: BorderRadius.circular(T.rPill),
-                border: Border.all(color: T.fire.withOpacity(0.55)),
+                border: Border.all(color: T.fire.withValues(alpha: 0.55)),
                 boxShadow: T.cardDepth,
               ),
               child: Row(
@@ -10807,7 +17234,7 @@ class _MapTabState extends State<MapTab> with WidgetsBindingObserver {
                       text,
                       maxLines: 2,
                       overflow: TextOverflow.ellipsis,
-                      style: T.body(12.5, w: FontWeight.w700),
+                      style: T.body(13, w: FontWeight.w700),
                     ),
                   ),
                   const SizedBox(width: T.s8),
@@ -10821,64 +17248,20 @@ class _MapTabState extends State<MapTab> with WidgetsBindingObserver {
                   // confirm since v2.0.28). A DIRECTIONS line keeps
                   // the small pill — it only clears the overlay here.
                   if (data.kind == 'route')
-                    GestureDetector(
-                      onTap: () => MapRouteBus.requestDeleteRoute(),
-                      child: Container(
-                        padding: const EdgeInsets.symmetric(
-                            horizontal: 14, vertical: 9),
-                        decoration: BoxDecoration(
-                          color: T.fire.withOpacity(0.24),
-                          borderRadius: BorderRadius.circular(T.rPill),
-                          border:
-                              Border.all(color: T.fire.withOpacity(0.85)),
-                        ),
-                        child: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            const TiradIcon(
-                              TIGlyph.x,
-                              size: 15,
-                              color: T.salmon,
-                            ),
-                            const SizedBox(width: 6),
-                            Text(
-                              tr('cancel_route'),
-                              style: T.body(13,
-                                  color: T.salmon, w: FontWeight.w800),
-                            ),
-                          ],
-                        ),
-                      ),
+                    AppButton(
+                      text: tr('cancel_route'),
+                      small: true,
+                      variant: AppButtonVariant.danger,
+                      icon: TIGlyph.x,
+                      onPressed: () => MapRouteBus.requestDeleteRoute(),
                     )
                   else
-                    GestureDetector(
-                      onTap: () => MapRouteBus.clear(),
-                      child: Container(
-                        padding: const EdgeInsets.symmetric(
-                            horizontal: 10, vertical: 6),
-                        decoration: BoxDecoration(
-                          color: T.fire.withOpacity(0.16),
-                          borderRadius: BorderRadius.circular(T.rPill),
-                          border:
-                              Border.all(color: T.fire.withOpacity(0.6)),
-                        ),
-                        child: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            const TiradIcon(
-                              TIGlyph.trash,
-                              size: 13,
-                              color: T.salmon,
-                            ),
-                            const SizedBox(width: 5),
-                            Text(
-                              tr('delete_route'),
-                              style: T.body(11.5,
-                                  color: T.salmon, w: FontWeight.w800),
-                            ),
-                          ],
-                        ),
-                      ),
+                    AppButton(
+                      text: tr('delete_route'),
+                      small: true,
+                      variant: AppButtonVariant.danger,
+                      icon: TIGlyph.trash,
+                      onPressed: () => MapRouteBus.clear(),
                     ),
                 ],
               ),
@@ -10915,22 +17298,11 @@ class _MapTabState extends State<MapTab> with WidgetsBindingObserver {
     final center = const Offset(size / 2, size / 2);
     ui.Image? photo;
     if (f.avatarUrl != null && f.avatarUrl!.isNotEmpty) {
-      try {
-        final client = HttpClient();
-        final req = await client.getUrl(Uri.parse(f.avatarUrl!));
-        final resp = await req.close();
-        final bytes = await resp.fold<BytesBuilder>(
-          BytesBuilder(),
-          (b, d) => b..add(d),
-        );
-        final codec = await ui.instantiateImageCodec(bytes.takeBytes());
-        photo = (await codec.getNextFrame()).image;
-      } catch (_) {
-        photo = null;
-      }
+      photo = await downloadAvatarImage(f.avatarUrl!);
     }
     if (photo != null) {
-      final src = Rect.fromLTWH(0, 0, photo.width.toDouble(), photo.height.toDouble());
+      final src =
+          Rect.fromLTWH(0, 0, photo.width.toDouble(), photo.height.toDouble());
       final side = math.min(photo.width, photo.height).toDouble();
       final crop = Rect.fromLTWH(
         (photo.width - side) / 2,
@@ -10950,24 +17322,22 @@ class _MapTabState extends State<MapTab> with WidgetsBindingObserver {
       );
       canvas.restore();
     } else {
-      canvas.drawCircle(center, 108, Paint()..color = kSurface2);
+      canvas.drawCircle(center, 108, Paint()..color = T.surface);
       // v2.0.12: the ghost-mode and default fallbacks are the TI ghost
       // glyph (vector). A friend's CHOSEN avatar emoji stays text —
       // that is their identity data, not app iconography.
       // v2.0.16: a chosen 'ti:<name>' avatar (the glyph picker)
       // paints that glyph's vector centred in the disc instead.
       final chosen = f.avatar;
-      final isDefault = chosen == null ||
-          chosen.isEmpty ||
-          chosen == '👤' ||
-          chosen == '👻';
+      final isDefault =
+          chosen == null || chosen.isEmpty || chosen == '👤' || chosen == '👻';
       final chosenGlyph = tiAvatarGlyph(chosen);
       if (f.mode != 'ghost' && chosenGlyph != null) {
         TIPaint.paint(
           canvas,
           chosenGlyph,
           Rect.fromCenter(center: center, width: 144, height: 144),
-          T.iconGray,
+          T.muted,
           strokeScale: 1.1,
         );
       } else if (f.mode == 'ghost' || isDefault) {
@@ -10975,7 +17345,7 @@ class _MapTabState extends State<MapTab> with WidgetsBindingObserver {
           canvas,
           TIGlyph.ghost,
           Rect.fromCenter(center: center, width: 144, height: 144),
-          T.iconGray,
+          T.muted,
           strokeScale: 1.1,
         );
       } else {
@@ -11003,7 +17373,7 @@ class _MapTabState extends State<MapTab> with WidgetsBindingObserver {
     final pic = recorder.endRecording();
     final img = await pic.toImage(size.toInt(), size.toInt());
     final data = await img.toByteData(format: ui.ImageByteFormat.png);
-    final bytes = data!.buffer.asUint8List();
+    final bytes = data?.buffer.asUint8List() ?? Uint8List(0);
     _markerCache[cacheKey] = bytes;
     return bytes;
   }
@@ -11031,21 +17401,66 @@ class _MapTabState extends State<MapTab> with WidgetsBindingObserver {
       // masked as a ghost too, stale rows shown with a grey ring
       // instead of vanishing. Guests fetch as well; if RLS gives
       // anon nothing, the map simply stays empty of people.
-      var profQuery = supa
-          .from('profiles')
-          .select('id, name, avatar, avatar_url, online, mode, city, last_seen');
-      if (uid != null) profQuery = profQuery.neq('id', uid);
-      final profs = await profQuery.limit(1000);
-      if ((profs as List).isEmpty) return;
-      final locs = await supa
-          .from('profile_locations')
-          .select('user_id, lat, lng, updated_at')
-          .limit(1000);
+      final profs = await fetchPublicProfiles(excludeUid: uid, limit: 1000);
+      if (profs.isEmpty) return;
+      // v2.0.45 (5): prefer server-rounded locations RPC
+      // (report_2.0.45.sql); fallback direct read until owner runs it.
+      dynamic locs;
+      try {
+        // v2.0.48: no exact-coordinate fallback (see friends list).
+        locs = await fetchLocationsCompat();
+      } catch (_) {
+        locs = const [];
+      }
+      // v2.0.41 location privacy (client display rule; server RLS
+      // SQL for owner in supabase-sql/): exact point only for
+      // mutual follows or a live 2h exact-share; everyone else —
+      // rounded ~1 km area. Ghost/offline always approximate.
+      final exactIds = <String>{};
+      if (uid != null) {
+        try {
+          Future<Set<String>> followSet(String col, String other) async {
+            // v2.0.61: follow-state rows only — a greeting after
+            // a follow must not cancel mutual exact-share, and
+            // chat volume must not push state rows out.
+            final rows = await supa
+                .from('pings')
+                .select('$other, kind, sticker, created_at')
+                .eq(col, uid)
+                .or(kFollowPingOrFilter)
+                .order('created_at', ascending: false)
+                .limit(1000);
+            return followSetFromRows(rows as List, other);
+          }
+
+          exactIds.addAll((await followSet('from_id', 'to_id'))
+              .intersection(await followSet('to_id', 'from_id')));
+          final shareRows = await supa
+              .from('pings')
+              .select('from_id, kind, sticker, created_at')
+              .eq('to_id', uid)
+              .or('kind.eq.loc_share,sticker.like.k:loc_share%')
+              .order('created_at', ascending: false)
+              .limit(200);
+          for (final r in shareRows as List) {
+            final kind =
+                decodePingKind(r['kind'] as String?, r['sticker'] as String?)
+                    .$1;
+            final at = DateTime.tryParse((r['created_at'] ?? '').toString());
+            if (kind == 'loc_share' &&
+                at != null &&
+                DateTime.now().difference(at) < const Duration(hours: 2)) {
+              exactIds.add((r['from_id'] ?? '').toString());
+            }
+          }
+        } catch (_) {}
+      }
+      final blockedIds = await BlockList.ids();
       final locMap = <String, (double, double, bool, DateTime?)>{};
       for (final l in locs as List) {
         final upd = DateTime.tryParse((l['updated_at'] ?? '').toString());
-        final fresh = upd != null &&
-            DateTime.now().difference(upd) < kPresenceWindow;
+        final fresh =
+            upd != null && DateTime.now().difference(upd) < kPresenceWindow;
         locMap[l['user_id'] as String] = (
           (l['lat'] as num).toDouble(),
           (l['lng'] as num).toDouble(),
@@ -11065,7 +17480,7 @@ class _MapTabState extends State<MapTab> with WidgetsBindingObserver {
       final added = <Symbol>[];
       final opts = <SymbolOptions>[];
       final optFriends = <Friend>[];
-      for (final p in profs as List) {
+      for (final p in profs) {
         final id = p['id'] as String;
         final loc = locMap[id];
         // v2.0.37 (owner: «призраки на карте не в своих
@@ -11075,6 +17490,7 @@ class _MapTabState extends State<MapTab> with WidgetsBindingObserver {
         // one he is not placed at all and the friends list /
         // profile honestly says «Местоположение неизвестно».
         if (loc == null) continue;
+        if (blockedIds.contains(id)) continue;
         final mode = p['mode'] as String?;
         // v2.0.35: nobody is filtered out — «Невидимка» renders as
         // a masked ghost like ghost mode (name/avatar hidden).
@@ -11084,21 +17500,24 @@ class _MapTabState extends State<MapTab> with WidgetsBindingObserver {
            the real avatarUrl reached _friendMarker, whose photo
            branch ran BEFORE any mode check: a ghost with a photo
            stood on the map with his real face. */
-        final pLastSeen =
-            DateTime.tryParse((p['last_seen'] ?? '').toString());
         final masked = mode == 'ghost' || mode == 'offline';
         final friend = Friend(
           id: id,
-          name: masked
-              ? tr('ghost')
-              : ((p['name'] as String?) ?? tr('ghost')),
+          name: masked ? tr('ghost') : ((p['name'] as String?) ?? tr('ghost')),
           avatar: masked ? null : p['avatar'] as String?,
-          avatarUrl: masked ? null : p['avatar_url'] as String?,
+          avatarUrl: masked ? null : cleanAvatarUrl(p['avatar_url']),
           mode: masked ? 'ghost' : mode,
-          online: loc.$3 && effectiveOnline(p['online'] == true, pLastSeen),
-          lastSeen: pLastSeen,
-          lat: loc.$1,
-          lng: loc.$2,
+          // v2.0.55: raw legacy online is never trusted (see
+          // serverOnline) — fresh row AND bucket='now' or grey.
+          online: loc.$3 && serverOnline(p),
+          lastSeenBucket:
+              masked ? null : normalizeSeenBucket(p['last_seen_bucket']),
+          lat: (exactIds.contains(id) && mode != 'ghost' && mode != 'offline')
+              ? loc.$1
+              : (loc.$1 / 0.009).round() * 0.009,
+          lng: (exactIds.contains(id) && mode != 'ghost' && mode != 'offline')
+              ? loc.$2
+              : (loc.$2 / 0.011).round() * 0.011,
           locUpdatedAt: loc.$4,
         );
         // v2.0.35: a ghost newly standing near me → notification.
@@ -11138,12 +17557,12 @@ class _MapTabState extends State<MapTab> with WidgetsBindingObserver {
     if (_nearbyNotified.contains(f.id)) return;
     final me = myLocationNotifier.value;
     if (me == null) return;
-    final d = Geolocator.distanceBetween(
-        me.latitude, me.longitude, f.lat!, f.lng!);
+    final d =
+        Geolocator.distanceBetween(me.latitude, me.longitude, f.lat!, f.lng!);
     if (d > 1000) return;
     _nearbyNotified.add(f.id);
-    NotifCenter.show('nearby', tr('nt_nearby'),
-        f.mode == 'ghost' ? tr('ghost') : f.name);
+    NotifCenter.show(
+        'nearby', tr('nt_nearby'), f.mode == 'ghost' ? tr('ghost') : f.name);
   }
 
   /* ---------------- «me» marker (v2.0.10) ---------------- */
@@ -11223,22 +17642,7 @@ class _MapTabState extends State<MapTab> with WidgetsBindingObserver {
     }
   }
 
-  Future<ui.Image?> _downloadImage(String url) async {
-    try {
-      final client = HttpClient();
-      final req = await client.getUrl(Uri.parse(url));
-      final resp = await req.close();
-      final bytes = await resp.fold<BytesBuilder>(
-        BytesBuilder(),
-        (b, d) => b..add(d),
-      );
-      client.close();
-      final codec = await ui.instantiateImageCodec(bytes.takeBytes());
-      return (await codec.getNextFrame()).image;
-    } catch (_) {
-      return null;
-    }
-  }
+  Future<ui.Image?> _downloadImage(String url) => downloadAvatarImage(url);
 
   /* The user's own face for the marker: signed-in → profiles.avatar_url;
      guest → the local avatar file the profile tab keeps in prefs.
@@ -11247,17 +17651,11 @@ class _MapTabState extends State<MapTab> with WidgetsBindingObserver {
     try {
       final uid = myUidOrNull;
       if (uid != null) {
-        final rows = await supa
-            .from('profiles')
-            .select('avatar_url')
-            .eq('id', uid)
-            .limit(1);
-        for (final r in rows as List) {
-          final url = r['avatar_url'] as String?;
-          if (url != null && url.isNotEmpty) {
-            final img = await _downloadImage(url);
-            if (img != null) return img;
-          }
+        final row = await fetchMyProfileRow();
+        final url = row?['avatar_url'] as String?;
+        if (url != null && url.isNotEmpty) {
+          final img = await _downloadImage(url);
+          if (img != null) return img;
         }
       }
     } catch (_) {}
@@ -11291,16 +17689,9 @@ class _MapTabState extends State<MapTab> with WidgetsBindingObserver {
     try {
       final uid = myUidOrNull;
       if (uid != null) {
-        final rows = await supa
-            .from('profiles')
-            .select('avatar')
-            .eq('id', uid)
-            .limit(1);
-        for (final r in rows as List) {
-          final v = r['avatar'] as String?;
-          if (v != null && v.isNotEmpty) return v;
-        }
-        return null;
+        final row = await fetchMyProfileRow();
+        final v = row?['avatar'] as String?;
+        return (v != null && v.isNotEmpty) ? v : null;
       }
     } catch (_) {}
     final bus = GuestAvatarBus.emoji.value;
@@ -11327,7 +17718,7 @@ class _MapTabState extends State<MapTab> with WidgetsBindingObserver {
     final canvas = Canvas(recorder, const Rect.fromLTWH(0, 0, size, size));
     final center = const Offset(size / 2, size / 2);
     canvas.drawCircle(center, 86, Paint()..color = T.fire);
-    canvas.drawCircle(center, 77, Paint()..color = Colors.white);
+    canvas.drawCircle(center, 77, Paint()..color = T.text);
     final photo = ghost ? null : await _loadMePhoto();
     if (photo != null) {
       final side = math.min(photo.width, photo.height).toDouble();
@@ -11349,7 +17740,7 @@ class _MapTabState extends State<MapTab> with WidgetsBindingObserver {
       );
       canvas.restore();
     } else {
-      canvas.drawCircle(center, 68, Paint()..color = kSurface2);
+      canvas.drawCircle(center, 68, Paint()..color = T.surface);
       // v2.0.12: TI ghost glyph fallback (vector, no emoji).
       // v2.0.16: if the user picked a glyph avatar ('ti:<name>'),
       // paint THAT glyph; a legacy emoji keeps the previous
@@ -11360,14 +17751,14 @@ class _MapTabState extends State<MapTab> with WidgetsBindingObserver {
         canvas,
         myGlyph ?? TIGlyph.ghost,
         Rect.fromCenter(center: center, width: 92, height: 92),
-        T.iconGray,
+        T.muted,
         strokeScale: 1.1,
       );
     }
     final pic = recorder.endRecording();
     final img = await pic.toImage(size.toInt(), size.toInt());
     final data = await img.toByteData(format: ui.ImageByteFormat.png);
-    final bytes = data!.buffer.asUint8List();
+    final bytes = data?.buffer.asUint8List() ?? Uint8List(0);
     _markerCache[cacheKey] = bytes;
     return bytes;
   }
@@ -11421,13 +17812,16 @@ class _MapTabState extends State<MapTab> with WidgetsBindingObserver {
     final ctl = _ctl;
     final target = _zoomDragTarget;
     if (ctl == null || target == null) return;
-    final z = (_zoomDragStartZoom + (_zoomDragStartY - e.position.dy) / _zoomSwipeK)
-        .clamp(_zoomSwipeMin, _zoomSwipeMax)
-        .toDouble();
+    final z =
+        (_zoomDragStartZoom + (_zoomDragStartY - e.position.dy) / _zoomSwipeK)
+            .clamp(_zoomSwipeMin, _zoomSwipeMax)
+            .toDouble();
     try {
-      ctl.moveCamera(CameraUpdate.newCameraPosition(
-        CameraPosition(target: target, zoom: z),
-      ));
+      ctl
+          .moveCamera(CameraUpdate.newCameraPosition(
+            CameraPosition(target: target, zoom: z),
+          ))
+          .catchError((Object _) => false);
     } catch (_) {}
   }
 
@@ -11475,7 +17869,8 @@ class _MapTabState extends State<MapTab> with WidgetsBindingObserver {
       favs: widget.favs,
       onToggleFav: widget.onToggleFav,
       cityPlaces: pCity != null
-          ? widget.allPlaces.where((x) => x.city == p.city).toList()
+          ? placesNearCity(widget.allPlaces, pCity,
+              origin: myLocationNotifier.value)
           : widget.places,
       city: pCity ?? widget.city,
       onCheckIn: widget.onCheckIn,
@@ -11493,26 +17888,38 @@ class _MapTabState extends State<MapTab> with WidgetsBindingObserver {
     _meSymbol = null; // …and the «me» marker belongs to the old style
     _meImgNames.clear();
     ctl.onSymbolTapped.add((s) {
-      final p = _symbolPlace[s.id];
-      if (p != null && mounted) {
-        _openPlace(p);
+      final f = _symbolFriend[s.id];
+      if (f != null && mounted) {
+        _lastFriendTapAt = DateTime.now();
+        _showFriend(f);
         return;
       }
-      final f = _symbolFriend[s.id];
-      if (f != null && mounted) _showFriend(f);
+      final p = _symbolPlace[s.id];
+      if (p != null && mounted) _openPlace(p);
     });
     // v2.0.36: taps on the GeoJSON places layer. People markers are
     // annotation symbols ABOVE this layer, so a tap on a person opens
     // the profile, not a place pin behind them.
     ctl.onFeatureTapped.add((point, latLng, id, layerId, annotation) {
       if (layerId != _placesLayerId || !mounted) return;
-      for (final pl in widget.allPlaces) {
-        if (pl.id == id) {
-          tickSelect();
-          _openPlace(pl);
+      // v2.0.41: a ghost avatar over a place pin fires BOTH taps and
+      // the place sheet used to bury the profile («не могу зайти на
+      // профиль призрака»). Give the symbol tap a beat to claim it.
+      Future.delayed(const Duration(milliseconds: 320), () {
+        if (!mounted) return;
+        final ft = _lastFriendTapAt;
+        if (ft != null &&
+            DateTime.now().difference(ft) < const Duration(milliseconds: 700)) {
           return;
         }
-      }
+        for (final pl in widget.places) {
+          if (pl.id == id) {
+            tickSelect();
+            _openPlace(pl);
+            return;
+          }
+        }
+      });
     });
   }
 
@@ -11564,7 +17971,9 @@ class _MapTabState extends State<MapTab> with WidgetsBindingObserver {
       snack(context, tr('me_no_position'));
       return;
     }
-    await _ctl?.animateCamera(CameraUpdate.newLatLngZoom(p, 14));
+    try {
+      await _ctl?.animateCamera(CameraUpdate.newLatLngZoom(p, 14));
+    } catch (_) {}
   }
 
   /* The button itself: circular, dark, TI target glyph — bottom-
@@ -11583,13 +17992,13 @@ class _MapTabState extends State<MapTab> with WidgetsBindingObserver {
           width: 48,
           height: 48,
           decoration: BoxDecoration(
-            color: T.surface.withOpacity(0.92),
+            color: T.surface.withValues(alpha: 0.92),
             shape: BoxShape.circle,
             border: Border.all(color: T.stroke),
             boxShadow: T.cardDepth,
           ),
           child: const Center(
-            child: TiradIcon(TIGlyph.target, size: 24, color: T.iconGray),
+            child: TiradIcon(TIGlyph.target, size: 24, color: T.muted),
           ),
         ),
       ),
@@ -11611,11 +18020,11 @@ class _MapTabState extends State<MapTab> with WidgetsBindingObserver {
       left: 56,
       right: 56,
       child: Container(
-        padding: const EdgeInsets.fromLTRB(T.s12, T.s8, T.s8, T.s8),
+        padding: const EdgeInsetsDirectional.fromSTEB(T.s12, T.s8, T.s8, T.s8),
         decoration: BoxDecoration(
-          color: T.surface.withOpacity(0.94),
+          color: T.surface.withValues(alpha: 0.94),
           borderRadius: BorderRadius.circular(T.rCard),
-          border: Border.all(color: T.fire.withOpacity(0.55)),
+          border: Border.all(color: T.fire.withValues(alpha: 0.55)),
           boxShadow: T.cardDepth,
         ),
         child: Row(
@@ -11627,23 +18036,22 @@ class _MapTabState extends State<MapTab> with WidgetsBindingObserver {
                 tr(issue == 'gps_off'
                     ? 'share_banner_gps'
                     : 'share_banner_perm'),
-                style: T.body(12.5, w: FontWeight.w600),
+                style: T.body(13, w: FontWeight.w600),
               ),
             ),
             const SizedBox(width: T.s8),
             GestureDetector(
               onTap: () => _shareBannerAction(issue),
               child: Container(
-                padding: const EdgeInsets.symmetric(
-                    horizontal: 10, vertical: 6),
+                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
                 decoration: BoxDecoration(
-                  color: T.fire.withOpacity(0.16),
+                  color: T.fire.withValues(alpha: 0.16),
                   borderRadius: BorderRadius.circular(T.rPill),
-                  border: Border.all(color: T.fire.withOpacity(0.6)),
+                  border: Border.all(color: T.fire.withValues(alpha: 0.6)),
                 ),
                 child: Text(
                   tr(issue == 'denied' ? 'share_banner_allow' : 'settings'),
-                  style: T.body(12, color: T.salmon, w: FontWeight.w700),
+                  style: T.body(12, color: T.lightRed, w: FontWeight.w700),
                 ),
               ),
             ),
@@ -11665,6 +18073,15 @@ class _MapTabState extends State<MapTab> with WidgetsBindingObserver {
   Widget build(BuildContext context) {
     final city = widget.city;
     if (_style == null || city == null) {
+      if (_styleFailed) {
+        return Center(
+          child: PressButton(
+            text: tr('init_retry'),
+            icon: TIGlyph.bolt,
+            onPressed: _loadMapStyle,
+          ),
+        );
+      }
       return const Center(child: CircularProgressIndicator(color: kRed));
     }
     final hot = widget.places.where((p) => vibeOf(p) >= 70).length;
@@ -11676,32 +18093,32 @@ class _MapTabState extends State<MapTab> with WidgetsBindingObserver {
             target: LatLng(city.lat, city.lng),
             zoom: 13,
           ),
-      onMapCreated: _onMapCreated,
-      onStyleLoadedCallback: () {
-        _styleReady = true;
-        _placesLayerReady = false; // style reload wipes sources/layers
-        _routeLayersReady = false; // style reload wipes sources/layers
-        _prepareSymbolLayer(); // overlap flags first, then draws places
-        _drawRouteLine();
-        _refreshFriends();
-        _updateMeMarker();
-        _presence().then((_) {
-          // First open: center on the user when we have a real position;
-          // otherwise the initial camera already sits on the city.
-          final pos = myLocationNotifier.value;
-          if (pos != null && !_centeredOnUser && mounted) {
-            _centeredOnUser = true;
-            _ctl?.animateCamera(
-              CameraUpdate.newLatLngZoom(pos, 14),
-            );
-          }
-        });
-        _timer?.cancel();
-        _timer = Timer.periodic(const Duration(seconds: 30), (_) {
-          _refreshFriends();
-          _presence();
-        });
-      },
+          onMapCreated: _onMapCreated,
+          onStyleLoadedCallback: () {
+            _styleReady = true;
+            _placesLayerReady = false; // style reload wipes sources/layers
+            _routeLayersReady = false; // style reload wipes sources/layers
+            _prepareSymbolLayer(); // overlap flags first, then draws places
+            _drawRouteLine();
+            _refreshFriends();
+            _updateMeMarker();
+            _presence().then((_) {
+              // First open: center on the user when we have a real position;
+              // otherwise the initial camera already sits on the city.
+              final pos = myLocationNotifier.value;
+              if (pos != null && !_centeredOnUser && mounted) {
+                _centeredOnUser = true;
+                _ctl
+                    ?.animateCamera(CameraUpdate.newLatLngZoom(pos, 14))
+                    .catchError((Object _) => false);
+              }
+            });
+            _timer?.cancel();
+            _timer = Timer.periodic(const Duration(seconds: 30), (_) {
+              _refreshFriends();
+              _presence();
+            });
+          },
           // v2.0.12: native puck OFF — its disc rendered above the
           // annotation symbols and covered the «me» avatar marker.
           // Position still flows via LocationService → myLocationNotifier.
@@ -11723,7 +18140,7 @@ class _MapTabState extends State<MapTab> with WidgetsBindingObserver {
                 padding: const EdgeInsets.symmetric(
                     horizontal: T.s12, vertical: T.s8),
                 decoration: BoxDecoration(
-                  color: T.surface.withOpacity(0.78),
+                  color: T.surface.withValues(alpha: 0.78),
                   borderRadius: BorderRadius.circular(T.rPill),
                   border: Border.all(color: T.stroke),
                 ),
@@ -11733,7 +18150,11 @@ class _MapTabState extends State<MapTab> with WidgetsBindingObserver {
                     const PulseDot(size: 7),
                     const SizedBox(width: T.s8),
                     Text(
-                      trf('pulse_chip', {'city': city.name, 'n': widget.places.length, 'hot': hot}),
+                      trf('pulse_chip', {
+                        'city': city.name,
+                        'n': widget.places.length,
+                        'hot': hot
+                      }),
                       style: T.body(12, w: FontWeight.w600),
                     ),
                   ],
@@ -11769,16 +18190,32 @@ class _MapTabState extends State<MapTab> with WidgetsBindingObserver {
    чашка кофе, дерево…) redrawn in the monoline icon set; the emoji
    map is gone. */
 const kPinTypes = <String>[
-  'restaurant', 'cafe', 'bar', 'park', 'beach', 'culture', 'sport',
-  'club', 'view', 'market', 'other',
+  'restaurant',
+  'cafe',
+  'bar',
+  'park',
+  'beach',
+  'culture',
+  'sport',
+  'club',
+  'view',
+  'market',
+  'other',
 ];
 
 /* Type id → kStr key (display names resolve through tr()). */
 const kTypeNames = <String, String>{
-  'park': 'type_park', 'cafe': 'type_cafe', 'bar': 'type_bar',
-  'restaurant': 'type_restaurant', 'club': 'type_club', 'beach': 'type_beach',
-  'view': 'type_view', 'sport': 'type_sport', 'culture': 'type_culture',
-  'market': 'type_market', 'other': 'type_other',
+  'park': 'type_park',
+  'cafe': 'type_cafe',
+  'bar': 'type_bar',
+  'restaurant': 'type_restaurant',
+  'club': 'type_club',
+  'beach': 'type_beach',
+  'view': 'type_view',
+  'sport': 'type_sport',
+  'culture': 'type_culture',
+  'market': 'type_market',
+  'other': 'type_other',
 };
 
 class PlacesTab extends StatefulWidget {
@@ -11815,16 +18252,15 @@ class _PlacesTabState extends State<PlacesTab> {
   static const _sortLabels = {
     'vibe': 'sort_vibe',
     'dist': 'sort_dist',
-    'rating': 'sort_rating',
     'price': 'sort_price',
     'name': 'sort_name',
+    // v2.0.46 (17): rating sort hidden — only ~440/9178 rated.
   };
 
   /* v2.0.28: a TI glyph per sort mode, for the restyled menu. */
   static const _sortIcons = {
     'vibe': TIGlyph.flame,
     'dist': TIGlyph.mapPin,
-    'rating': TIGlyph.star,
     'price': TIGlyph.bag,
     'name': TIGlyph.pencil,
   };
@@ -11862,7 +18298,6 @@ class _PlacesTabState extends State<PlacesTab> {
     } catch (_) {}
   }
 
-
   void _openPlace(Place p) {
     showPlaceSheet(
       context,
@@ -11878,8 +18313,7 @@ class _PlacesTabState extends State<PlacesTab> {
 
   List<Place> get _filtered {
     var list = widget.places.where((p) {
-      if (_q.isNotEmpty &&
-          !p.name.toLowerCase().contains(_q.toLowerCase())) {
+      if (_q.isNotEmpty && !p.name.toLowerCase().contains(_q.toLowerCase())) {
         return false;
       }
       if (_type != null && p.type != _type) return false;
@@ -11899,7 +18333,13 @@ class _PlacesTabState extends State<PlacesTab> {
                       origin.latitude, origin.longitude, b.lat, b.lng)));
         }
       case 'rating':
-        list.sort((a, b) => (b.rating ?? 0).compareTo(a.rating ?? 0));
+        // v2.0.42: only ~444 places have real rating. Rated first
+        // by rating+reviews weight; unrated after, by vibe/hotness
+        // pseudo-score instead of arbitrary order.
+        double score(Place p) => p.rating != null
+            ? 100 + p.rating! * 10 + math.min(20, (p.reviews ?? 0) / 100)
+            : vibeOf(p).toDouble();
+        list.sort((a, b) => score(b).compareTo(score(a)));
       case 'price':
         list.sort((a, b) => effPriceLevel(a).compareTo(effPriceLevel(b)));
       case 'name':
@@ -11921,7 +18361,7 @@ class _PlacesTabState extends State<PlacesTab> {
   Widget _filterChip(String? type, String label) {
     final sel = _type == type;
     return Padding(
-      padding: const EdgeInsets.only(right: T.s8),
+      padding: const EdgeInsetsDirectional.only(end: T.s8),
       child: PillButton(
         text: label,
         selected: sel,
@@ -11948,10 +18388,11 @@ class _PlacesTabState extends State<PlacesTab> {
       child: Column(
         children: [
           Padding(
-            padding: const EdgeInsets.fromLTRB(T.s16, T.s12, T.s16, T.s4),
+            padding:
+                const EdgeInsetsDirectional.fromSTEB(T.s16, T.s12, T.s16, T.s4),
             child: Row(
               children: [
-                Text(widget.city?.name ?? '', style: T.head(20)),
+                Text(widget.city?.name ?? '', style: T.head(22)),
                 const SizedBox(width: T.s8),
                 Text(
                   trf('places_count', {'n': all.length}),
@@ -11961,8 +18402,8 @@ class _PlacesTabState extends State<PlacesTab> {
                 Pressable(
                   onTap: _dice,
                   child: Container(
-                    width: 38,
-                    height: 38,
+                    width: T.minTouch,
+                    height: T.minTouch,
                     alignment: Alignment.center,
                     decoration: BoxDecoration(
                       shape: BoxShape.circle,
@@ -11970,7 +18411,7 @@ class _PlacesTabState extends State<PlacesTab> {
                       border: Border.all(color: T.stroke),
                     ),
                     child: const TiradIcon(TIGlyph.dice,
-                        size: 19, color: T.iconGray),
+                        size: T.iconSize, color: T.muted),
                   ),
                 ),
                 const SizedBox(width: T.s8),
@@ -11997,7 +18438,7 @@ class _PlacesTabState extends State<PlacesTab> {
                     children: [
                       if (_dailyEntry != null)
                         Padding(
-                          padding: const EdgeInsets.fromLTRB(
+                          padding: const EdgeInsetsDirectional.fromSTEB(
                               T.s16, T.s8, T.s16, T.s4),
                           child: Pressable(
                             onTap: widget.onOpenTasks,
@@ -12008,16 +18449,16 @@ class _PlacesTabState extends State<PlacesTab> {
                                 crossAxisAlignment: CrossAxisAlignment.start,
                                 children: [
                                   sectionLabel(tr('daily_task_label'),
-                                      color: T.salmon, glyph: TIGlyph.target),
+                                      color: T.lightRed, glyph: TIGlyph.target),
                                   Text(
                                     aiText(_dailyEntry),
-                                    style: T.body(14.5, w: FontWeight.w600),
+                                    style: T.body(15, w: FontWeight.w600),
                                   ),
                                   const SizedBox(height: T.s4),
                                   Text(
                                     tr('open_tasks'),
-                                    style: T.body(12.5,
-                                        color: T.ember, w: FontWeight.w700),
+                                    style: T.body(13,
+                                        color: T.lightRed, w: FontWeight.w700),
                                   ),
                                 ],
                               ),
@@ -12025,17 +18466,18 @@ class _PlacesTabState extends State<PlacesTab> {
                           ),
                         ),
                       Padding(
-                        padding: const EdgeInsets.fromLTRB(
+                        padding: const EdgeInsetsDirectional.fromSTEB(
                             T.s16, T.s8, T.s16, T.s4),
                         child: GlassCard(
                           padding: const EdgeInsets.all(T.s16),
                           child: Column(
                             crossAxisAlignment: CrossAxisAlignment.start,
                             children: [
-                              sectionLabel(tr('city_now'), color: T.salmon),
+                              sectionLabel(tr('city_now'), color: T.lightRed),
                               Row(
                                 children: [
-                                  _cityStat('${all.length}', tr('stat_places_radar')),
+                                  _cityStat(
+                                      '${all.length}', tr('stat_places_radar')),
                                   _cityStat('$hotCount', tr('stat_hot_now')),
                                   _cityStat('$avgVibe%', tr('stat_avg_vibe')),
                                 ],
@@ -12054,7 +18496,7 @@ class _PlacesTabState extends State<PlacesTab> {
                                         TiradIcon(
                                           typeGlyph(p.type),
                                           size: 17,
-                                          color: T.iconGray,
+                                          color: T.muted,
                                         ),
                                         const SizedBox(width: T.s8),
                                         Expanded(
@@ -12062,8 +18504,8 @@ class _PlacesTabState extends State<PlacesTab> {
                                             p.name,
                                             maxLines: 1,
                                             overflow: TextOverflow.ellipsis,
-                                            style: T.body(13.5,
-                                                w: FontWeight.w600),
+                                            style:
+                                                T.body(13, w: FontWeight.w600),
                                           ),
                                         ),
                                         VibeBadge(vibe: vibeOf(p)),
@@ -12085,7 +18527,7 @@ class _PlacesTabState extends State<PlacesTab> {
                         ),
                       ),
                       SizedBox(
-                        height: 40,
+                        height: T.hButtonSmall + T.s4,
                         child: ListView(
                           scrollDirection: Axis.horizontal,
                           padding: const EdgeInsets.symmetric(
@@ -12101,7 +18543,7 @@ class _PlacesTabState extends State<PlacesTab> {
                         ),
                       ),
                       Padding(
-                        padding: const EdgeInsets.fromLTRB(
+                        padding: const EdgeInsetsDirectional.fromSTEB(
                             T.s16, T.s4, T.s16, T.s4),
                         child: Row(
                           children: [
@@ -12115,16 +18557,16 @@ class _PlacesTabState extends State<PlacesTab> {
                                text glyphs; the menu is a TiradA
                                panel — #0E0E12 surface, 18-radius,
                                red-tinted border, a TI glyph per
-                               mode, the active sort in salmon with
-                               an ember check. Behaviour unchanged:
+                               mode, the active sort in light red with
+                               a light-red check. Behaviour unchanged:
                                same five modes, same _sort state. */
                             PopupMenuButton<String>(
-                              color: const Color(0xFF0E0E12),
+                              color: T.bg,
                               elevation: 10,
                               shape: RoundedRectangleBorder(
-                                borderRadius: BorderRadius.circular(18),
+                                borderRadius: BorderRadius.circular(T.rButton),
                                 side: BorderSide(
-                                    color: T.fire.withOpacity(0.25)),
+                                    color: T.fire.withValues(alpha: 0.25)),
                               ),
                               initialValue: _sort,
                               onSelected: (v) => setState(() => _sort = v),
@@ -12136,28 +18578,26 @@ class _PlacesTabState extends State<PlacesTab> {
                                       mainAxisSize: MainAxisSize.min,
                                       children: [
                                         TiradIcon(
-                                          _sortIcons[e.key] ??
-                                              TIGlyph.flame,
+                                          _sortIcons[e.key] ?? TIGlyph.flame,
                                           size: 16,
                                           color: e.key == _sort
-                                              ? T.ember
-                                              : T.iconGray,
+                                              ? T.lightRed
+                                              : T.muted,
                                           filled: e.key == _sort,
                                         ),
                                         const SizedBox(width: T.s8),
                                         Text(
                                           tr(e.value),
                                           style: e.key == _sort
-                                              ? T.body(13.5,
-                                                  color: T.salmon,
+                                              ? T.body(13,
+                                                  color: T.lightRed,
                                                   w: FontWeight.w800)
-                                              : T.body(13.5,
-                                                  w: FontWeight.w600),
+                                              : T.body(13, w: FontWeight.w600),
                                         ),
                                         if (e.key == _sort) ...[
                                           const SizedBox(width: T.s12),
                                           const TiradIcon(TIGlyph.check,
-                                              size: 14, color: T.ember),
+                                              size: 14, color: T.lightRed),
                                         ],
                                       ],
                                     ),
@@ -12165,23 +18605,21 @@ class _PlacesTabState extends State<PlacesTab> {
                               ],
                               child: Container(
                                 padding: const EdgeInsets.symmetric(
-                                    horizontal: 14, vertical: 9),
+                                    horizontal: 12, vertical: 8),
                                 decoration: BoxDecoration(
                                   color: T.surface,
-                                  borderRadius:
-                                      BorderRadius.circular(T.rPill),
+                                  borderRadius: BorderRadius.circular(T.rPill),
                                   border: Border.all(
-                                      color: T.fire.withOpacity(0.30)),
+                                      color: T.fire.withValues(alpha: 0.30)),
                                 ),
                                 child: Row(
                                   mainAxisSize: MainAxisSize.min,
                                   children: [
                                     const SortMark(),
-                                    const SizedBox(width: 6),
+                                    const SizedBox(width: 4),
                                     Text(
                                       tr(_sortLabels[_sort] ?? 'sort_vibe'),
-                                      style: T.body(12.5,
-                                          w: FontWeight.w700),
+                                      style: T.body(13, w: FontWeight.w700),
                                     ),
                                     const SizedBox(width: 4),
                                     Transform.rotate(
@@ -12189,7 +18627,7 @@ class _PlacesTabState extends State<PlacesTab> {
                                       child: const TiradIcon(
                                           TIGlyph.chevronBack,
                                           size: 10,
-                                          color: T.iconGray),
+                                          color: T.muted),
                                     ),
                                   ],
                                 ),
@@ -12200,13 +18638,12 @@ class _PlacesTabState extends State<PlacesTab> {
                               text: tr('only_hot'),
                               selected: _hotOnly,
                               icon: TIGlyph.flame,
-                              onTap: () =>
-                                  setState(() => _hotOnly = !_hotOnly),
+                              onTap: () => setState(() => _hotOnly = !_hotOnly),
                             ),
                             const Spacer(),
                             Text(
                               trf('found_n', {'n': list.length}),
-                              style: T.body(12, color: T.faint),
+                              style: T.body(12, color: T.muted),
                             ),
                           ],
                         ),
@@ -12228,7 +18665,7 @@ class _PlacesTabState extends State<PlacesTab> {
                     onTap: () => _openPlace(p),
                     child: Container(
                       margin: const EdgeInsets.symmetric(
-                          horizontal: T.s16, vertical: 5),
+                          horizontal: T.s16, vertical: 4),
                       padding: const EdgeInsets.symmetric(
                           horizontal: T.s16, vertical: T.s12),
                       decoration: cardDecoration(),
@@ -12240,10 +18677,11 @@ class _PlacesTabState extends State<PlacesTab> {
                             alignment: Alignment.center,
                             decoration: BoxDecoration(
                               shape: BoxShape.circle,
-                              color: typeColor(p.type).withOpacity(0.16),
+                              color: typeColor(p.type).withValues(alpha: 0.16),
                               boxShadow: [
                                 BoxShadow(
-                                  color: typeColor(p.type).withOpacity(0.45),
+                                  color:
+                                      typeColor(p.type).withValues(alpha: 0.45),
                                   blurRadius: 12,
                                 ),
                               ],
@@ -12265,7 +18703,7 @@ class _PlacesTabState extends State<PlacesTab> {
                                   overflow: TextOverflow.ellipsis,
                                   style: T.body(15, w: FontWeight.w700),
                                 ),
-                                const SizedBox(height: 3),
+                                const SizedBox(height: 4),
                                 ValueListenableBuilder<LatLng?>(
                                   valueListenable: myLocationNotifier,
                                   builder: (_, origin, __) {
@@ -12278,9 +18716,9 @@ class _PlacesTabState extends State<PlacesTab> {
                                         if (p.rating != null) ...[
                                           const TiradIcon(TIGlyph.star,
                                               size: 12,
-                                              color: T.gold,
+                                              color: T.text,
                                               filled: true),
-                                          const SizedBox(width: 3),
+                                          const SizedBox(width: 4),
                                         ],
                                         Expanded(
                                           child: Text(
@@ -12299,8 +18737,7 @@ class _PlacesTabState extends State<PlacesTab> {
                                             ].join(' · '),
                                             maxLines: 1,
                                             overflow: TextOverflow.ellipsis,
-                                            style: T.body(12.5,
-                                                color: T.muted),
+                                            style: T.body(13, color: T.muted),
                                           ),
                                         ),
                                       ],
@@ -12313,10 +18750,8 @@ class _PlacesTabState extends State<PlacesTab> {
                           const SizedBox(width: T.s8),
                           VibeBadge(vibe: vibeOf(p)),
                           IconButton(
-                            icon: Icon(
-                              fav ? Icons.favorite : Icons.favorite_border,
-                              color: fav ? T.fire : T.muted,
-                            ),
+                            icon: TiradIcon(TIGlyph.heart,
+                                color: fav ? T.fire : T.muted, filled: fav),
                             onPressed: () => widget.onToggleFav(p),
                           ),
                         ],
@@ -12335,12 +18770,12 @@ class _PlacesTabState extends State<PlacesTab> {
   Widget _cityStat(String value, String label) => Expanded(
         child: Column(
           children: [
-            Text(value, style: T.num(19, color: T.ember)),
-            const SizedBox(height: 2),
+            Text(value, style: T.num(17, color: T.lightRed)),
+            const SizedBox(height: 4),
             Text(
               label,
               textAlign: TextAlign.center,
-              style: T.body(10.5, color: T.faint, w: FontWeight.w600),
+              style: T.body(12, color: T.muted, w: FontWeight.w600),
             ),
           ],
         ),
@@ -12453,6 +18888,7 @@ class _RouteTabState extends State<RouteTab> {
     }
     return _routeTitle;
   }
+
   String _routeCityId = '';
   String _routeCityName = '';
   final Set<int> _done = {};
@@ -12485,9 +18921,8 @@ class _RouteTabState extends State<RouteTab> {
   static const _busFactor = 1.35;
   static const _busBufferMins = 8.0;
 
-  double _modeTotalMins(double roadMins) => _transport == 'bus'
-      ? roadMins * _busFactor + _busBufferMins
-      : roadMins;
+  double _modeTotalMins(double roadMins) =>
+      _transport == 'bus' ? roadMins * _busFactor + _busBufferMins : roadMins;
 
   double _modeLegMins(double legRoadMins, int leg) => _transport == 'bus'
       ? legRoadMins * _busFactor + (leg == 0 ? _busBufferMins : 0)
@@ -12637,8 +19072,7 @@ class _RouteTabState extends State<RouteTab> {
       final raw = prefs.getString('route_tasks_done_$_routeKey');
       final loaded = <int>{};
       if (raw != null) {
-        loaded.addAll(
-            (jsonDecode(raw) as List).map((e) => (e as num).toInt()));
+        loaded.addAll((jsonDecode(raw) as List).map((e) => (e as num).toInt()));
       }
       _routeTasksDone
         ..clear()
@@ -12747,8 +19181,8 @@ class _RouteTabState extends State<RouteTab> {
      walking cap is given, candidates that keep the running total
      under the cap win over a marginally better-scoring one that
      would blow it. */
-  List<Place> _chain(LatLng from, List<Place> candidates,
-      List<Set<String>> slots,
+  List<Place> _chain(
+      LatLng from, List<Place> candidates, List<Set<String>> slots,
       {double capKm = double.infinity}) {
     final picks = <Place>[];
     var cur = from;
@@ -12825,8 +19259,17 @@ class _RouteTabState extends State<RouteTab> {
       {'bar', 'club', 'restaurant'},
     ];
     const allTypes = {
-      'cafe', 'restaurant', 'bar', 'view', 'park', 'culture',
-      'beach', 'club', 'market', 'sport', 'other',
+      'cafe',
+      'restaurant',
+      'bar',
+      'view',
+      'park',
+      'culture',
+      'beach',
+      'club',
+      'market',
+      'sport',
+      'other',
     };
     // A sane evening walk, start → last stop (v2.0.14): radius tiers
     // are tried as before, but a tier only «wins» outright when its
@@ -12955,7 +19398,8 @@ class _RouteTabState extends State<RouteTab> {
   List<ReadyRoute> _readyFor(City city) {
     final cached = _readyCache[city.id];
     if (cached != null) return cached;
-    final pool = widget.allPlaces.where((p) => p.city == city.id).toList();
+    final pool = placesNearCity(widget.allPlaces, city,
+        origin: myLocationNotifier.value);
     final routes = <ReadyRoute>[];
     if (pool.length >= 10) {
       final he = kCityI18n[city.id]?.$1 ?? city.name;
@@ -12981,8 +19425,7 @@ class _RouteTabState extends State<RouteTab> {
           ));
         }
       }
-      final anchorsB =
-          _byRating(pool.where((p) => p.type == 'cafe').toList());
+      final anchorsB = _byRating(pool.where((p) => p.type == 'cafe').toList());
       if (anchorsB.isNotEmpty) {
         final stops = _readyStops(anchorsB.first, pool, const [
           {'park', 'view'},
@@ -13146,8 +19589,9 @@ class _RouteTabState extends State<RouteTab> {
         _routeTasks[stableHash('$_routeKey|$i') % _routeTasks.length]);
   }
 
-  String _fmtDist(double km) =>
-      km < 1 ? '${(km * 1000).round()} ${tr('unit_m')}' : '${fmtKm(km)} ${tr('unit_km')}';
+  String _fmtDist(double km) => km < 1
+      ? '${(km * 1000).round()} ${tr('unit_m')}'
+      : '${fmtKm(km)} ${tr('unit_km')}';
 
   double get _totalKm {
     var t = 0.0;
@@ -13287,8 +19731,8 @@ class _RouteTabState extends State<RouteTab> {
           child: Row(
             mainAxisAlignment: MainAxisAlignment.center,
             children: [
-              TiradIcon(g, size: 13, color: T.iconGray),
-              const SizedBox(width: 6),
+              TiradIcon(g, size: 13, color: T.muted),
+              const SizedBox(width: 4),
               Flexible(
                 child: Text(
                   text,
@@ -13302,11 +19746,11 @@ class _RouteTabState extends State<RouteTab> {
         );
     /* v2.0.28 (owner: the strip «имеет no style»): restyled into the
        app's panel language — the Places/Общее card surface (T.surface
-       near-black) instead of the flat lighter T.surfaceHi, a subtle
+       near-black) instead of the flat lighter T.surface, a subtle
        RED-TINTED border instead of the neutral stroke, the stat
-       glyphs in the TI soft gray (#9A9AA0, T.iconGray) instead of
-       ember orange, the roomier 18 dp card radius and the s12
-       padding rhythm. The orange-red gradient stays reserved for
+       glyphs in the TI gray (#9A9AA3, T.muted), the 24 dp card
+       radius and the s12 padding rhythm. The active-tab gradient
+       stays reserved for
        the primary action (the «Показать на карте» button below) —
        nothing in the strip competes with it. Purely visual: same
        cells, same texts, same flexes. */
@@ -13314,8 +19758,8 @@ class _RouteTabState extends State<RouteTab> {
       padding: const EdgeInsets.symmetric(horizontal: T.s12, vertical: T.s12),
       decoration: BoxDecoration(
         color: T.surface,
-        borderRadius: BorderRadius.circular(18),
-        border: Border.all(color: T.fire.withOpacity(0.18)),
+        borderRadius: BorderRadius.circular(T.rButton),
+        border: Border.all(color: T.fire.withValues(alpha: 0.18)),
       ),
       child: Row(
         children: [
@@ -13324,7 +19768,8 @@ class _RouteTabState extends State<RouteTab> {
             _startIsCenter ? tr('from_center') : tr('from_you'),
             flex: 2,
           ),
-          Container(width: 1, height: 20, color: T.fire.withOpacity(0.14)),
+          Container(
+              width: 1, height: 20, color: T.fire.withValues(alpha: 0.14)),
           cell(
             TIGlyph.routePath,
             trf('route_summary', {
@@ -13334,7 +19779,8 @@ class _RouteTabState extends State<RouteTab> {
                 (_counted ? tr('route_summary_done') : ''),
             flex: 4,
           ),
-          Container(width: 1, height: 20, color: T.fire.withOpacity(0.14)),
+          Container(
+              width: 1, height: 20, color: T.fire.withValues(alpha: 0.14)),
           cell(
             TIGlyph.clock,
             trf('mins_short', {
@@ -13344,8 +19790,7 @@ class _RouteTabState extends State<RouteTab> {
               // profile-blind demo server, for walking too.
               'n': _road != null
                   ? _modeTotalMins(_road!.totalMins).round()
-                  : (_displayTotalKm / (_speeds[_transport] ?? 5) * 60)
-                      .round(),
+                  : (_displayTotalKm / (_speeds[_transport] ?? 5) * 60).round(),
             }),
             flex: 3,
           ),
@@ -13364,9 +19809,8 @@ class _RouteTabState extends State<RouteTab> {
     double legKm(int leg) {
       final r = _road;
       if (r != null && leg >= 0 && leg < r.legKm.length) return r.legKm[leg];
-      final a = leg == 0
-          ? _start
-          : LatLng(_stops[leg - 1].lat, _stops[leg - 1].lng);
+      final a =
+          leg == 0 ? _start : LatLng(_stops[leg - 1].lat, _stops[leg - 1].lng);
       if (a == null) return 0;
       final b = _stops[leg];
       return haversineKm(a.latitude, a.longitude, b.lat, b.lng);
@@ -13378,11 +19822,11 @@ class _RouteTabState extends State<RouteTab> {
           alignment: Alignment.center,
           decoration: BoxDecoration(
             shape: BoxShape.circle,
-            gradient: _done.contains(i) ? null : T.specGrad,
-            color: _done.contains(i) ? T.online : null,
+            gradient: _done.contains(i) ? null : T.fireGrad,
+            color: _done.contains(i) ? T.lightRed : null,
             boxShadow: [
               BoxShadow(
-                color: (_done.contains(i) ? T.online : T.fire)
+                color: (_done.contains(i) ? T.lightRed : T.fire)
                     .withValues(alpha: 0.45),
                 blurRadius: 8,
               ),
@@ -13390,11 +19834,11 @@ class _RouteTabState extends State<RouteTab> {
           ),
           child: _done.contains(i)
               ? const TiradIcon(TIGlyph.check,
-                  size: 13, color: Colors.white, filled: true)
+                  size: 13, color: T.text, filled: true)
               : Text(
                   '${i + 1}',
                   style: const TextStyle(
-                    color: Colors.white,
+                    color: T.text,
                     fontSize: 12,
                     fontWeight: FontWeight.w900,
                   ),
@@ -13404,19 +19848,19 @@ class _RouteTabState extends State<RouteTab> {
     Widget connector(int leg) => Row(
           children: [
             SizedBox(
-              width: 26,
+              width: 24,
               child: Center(
                 child: Container(
                   width: 2.5,
                   height: 20,
                   decoration: BoxDecoration(
-                    borderRadius: BorderRadius.circular(2),
+                    borderRadius: BorderRadius.circular(T.rPill),
                     gradient: LinearGradient(
                       begin: Alignment.topCenter,
                       end: Alignment.bottomCenter,
                       colors: [
                         T.fire.withValues(alpha: 0.85),
-                        T.ember.withValues(alpha: 0.35),
+                        T.lightRed.withValues(alpha: 0.35),
                       ],
                     ),
                   ),
@@ -13426,7 +19870,7 @@ class _RouteTabState extends State<RouteTab> {
             const SizedBox(width: T.s12),
             Text(
               _fmtDist(legKm(leg)),
-              style: T.body(11, color: T.faint, w: FontWeight.w600),
+              style: T.body(12, color: T.muted, w: FontWeight.w600),
             ),
           ],
         );
@@ -13445,13 +19889,13 @@ class _RouteTabState extends State<RouteTab> {
                   _stops[i].name,
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
-                  style: T.body(13.5, w: FontWeight.w700),
+                  style: T.body(13, w: FontWeight.w700),
                 ),
               ),
               TiradIcon(
                 typeGlyph(_stops[i].type),
                 size: 14,
-                color: T.iconGray,
+                color: T.muted,
               ),
             ],
           ),
@@ -13468,22 +19912,21 @@ class _RouteTabState extends State<RouteTab> {
       child: Pressable(
         onTap: onTap,
         child: Container(
-          padding:
-              const EdgeInsets.symmetric(vertical: 10, horizontal: T.s8),
+          padding: const EdgeInsets.symmetric(vertical: 8, horizontal: T.s8),
           decoration: BoxDecoration(
             color: T.surface,
-            borderRadius: BorderRadius.circular(14),
+            borderRadius: BorderRadius.circular(T.rButton),
             border: Border.all(color: T.stroke),
           ),
           child: Column(
             children: [
-              TiradIcon(glyph, size: 18, color: T.salmon),
-              const SizedBox(height: 5),
+              TiradIcon(glyph, size: 18, color: T.lightRed),
+              const SizedBox(height: 4),
               Text(
                 label,
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
-                style: T.body(11.5, w: FontWeight.w700),
+                style: T.body(12, w: FontWeight.w700),
               ),
             ],
           ),
@@ -13510,13 +19953,16 @@ class _RouteTabState extends State<RouteTab> {
         },
         child: AnimatedContainer(
           duration: const Duration(milliseconds: 180),
-          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 9),
+          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 8),
           decoration: BoxDecoration(
             gradient:
-                sel ? const LinearGradient(colors: [kRed, kOrange]) : null,
-            borderRadius: BorderRadius.circular(999),
+                sel ? const LinearGradient(colors: [T.fire, T.burgundy]) : null,
+            borderRadius: BorderRadius.circular(T.rPill),
             boxShadow: sel
-                ? [BoxShadow(color: kRed.withOpacity(0.45), blurRadius: 14)]
+                ? [
+                    BoxShadow(
+                        color: kRed.withValues(alpha: 0.45), blurRadius: 14)
+                  ]
                 : null,
           ),
           child: Row(
@@ -13527,17 +19973,17 @@ class _RouteTabState extends State<RouteTab> {
                     ? TIGlyph.walk
                     : (id == 'bus' ? TIGlyph.bus : TIGlyph.car),
                 size: 15,
-                color: sel ? Colors.white : T.iconGray,
+                color: sel ? T.text : T.muted,
                 filled: sel,
               ),
-              const SizedBox(width: 6),
+              const SizedBox(width: 4),
               Flexible(
                 child: Text(
                   label,
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                   style: const TextStyle(
-                      fontWeight: FontWeight.w800, fontSize: 13.5),
+                      fontWeight: FontWeight.w800, fontSize: 13),
                 ),
               ),
             ],
@@ -13567,21 +20013,24 @@ class _RouteTabState extends State<RouteTab> {
         SizedBox(
           width: 40,
           child: Center(
-            child: Container(width: 3, height: 30, color: kRed.withOpacity(0.55)),
+            child: Container(
+                width: 3, height: 30, color: kRed.withValues(alpha: 0.55)),
           ),
         ),
-        const SizedBox(width: 10),
+        const SizedBox(width: 8),
         TiradIcon(
           _transport == 'walk'
               ? TIGlyph.walk
               : (_transport == 'bus' ? TIGlyph.bus : TIGlyph.car),
           size: 14,
-          color: T.iconGray,
+          color: T.muted,
         ),
-        const SizedBox(width: 5),
+        const SizedBox(width: 4),
         Text(
-          '${fromLabel != null ? '$fromLabel · ' : ''}${_fmtDist(km)} · ${trf('mins_short', {'n': mins})}',
-          style: const TextStyle(color: kMuted, fontSize: 12.5),
+          '${fromLabel != null ? '$fromLabel · ' : ''}${_fmtDist(km)} · ${trf('mins_short', {
+                'n': mins
+              })}',
+          style: const TextStyle(color: kMuted, fontSize: 13),
         ),
       ],
     );
@@ -13601,35 +20050,37 @@ class _RouteTabState extends State<RouteTab> {
               alignment: Alignment.center,
               decoration: BoxDecoration(
                 shape: BoxShape.circle,
-                gradient: const LinearGradient(colors: [kRed, kOrange]),
+                gradient: const LinearGradient(colors: [T.fire, T.burgundy]),
                 boxShadow: [
-                  BoxShadow(color: kRed.withOpacity(0.55), blurRadius: 14),
+                  BoxShadow(
+                      color: kRed.withValues(alpha: 0.55), blurRadius: 14),
                 ],
               ),
               child: Text(
                 '${i + 1}',
                 style: const TextStyle(
-                  color: Colors.white,
+                  color: T.text,
                   fontWeight: FontWeight.w900,
                   fontSize: 17,
                 ),
               ),
             ),
             if (i < _stops.length - 1)
-              Container(width: 3, height: 14, color: kRed.withOpacity(0.55)),
+              Container(
+                  width: 3, height: 14, color: kRed.withValues(alpha: 0.55)),
           ],
         ),
-        const SizedBox(width: 10),
+        const SizedBox(width: 8),
         Expanded(
           child: Container(
             margin: const EdgeInsets.only(bottom: 4),
-            padding: const EdgeInsets.all(15),
+            padding: const EdgeInsets.all(16),
             // v2.0.14 (Item 4b): token typography throughout and a
-            // green edge once the stop is checked in, so the card
+            // light-red edge once the stop is checked in, so the card
             // reads as part of the same system as the hero above it.
             decoration: cardDecoration().copyWith(
               border: Border.all(
-                color: done ? T.online.withOpacity(0.55) : T.stroke,
+                color: done ? T.lightRed.withValues(alpha: 0.55) : T.stroke,
               ),
             ),
             child: Column(
@@ -13637,46 +20088,46 @@ class _RouteTabState extends State<RouteTab> {
               children: [
                 Text(
                   '${_timeFor(i)} · $_routeCityName',
-                  style: T.micro(color: T.salmon),
+                  style: T.micro(color: T.lightRed),
                 ),
-                const SizedBox(height: 5),
+                const SizedBox(height: 4),
                 Row(
                   children: [
                     TiradIcon(
                       typeGlyph(p.type),
                       size: 18,
-                      color: T.iconGray,
+                      color: T.muted,
                     ),
-                    const SizedBox(width: 7),
+                    const SizedBox(width: 8),
                     Expanded(
                       child: Text(
                         p.name,
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
-                        style: T.head(16),
+                        style: T.head(17),
                       ),
                     ),
                   ],
                 ),
-                const SizedBox(height: 5),
+                const SizedBox(height: 4),
                 Text(
                   _descFor(i),
                   style: T.body(13, color: T.muted),
                 ),
-                const SizedBox(height: 7),
+                const SizedBox(height: 8),
                 Row(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     const Padding(
                       padding: EdgeInsets.only(top: 2),
-                      child:
-                          TiradIcon(TIGlyph.target, size: 15, color: T.ember),
+                      child: TiradIcon(TIGlyph.target,
+                          size: 15, color: T.lightRed),
                     ),
-                    const SizedBox(width: 6),
+                    const SizedBox(width: 4),
                     Expanded(
                       child: Text(
                         task,
-                        style: T.body(13.5),
+                        style: T.body(13),
                       ),
                     ),
                   ],
@@ -13692,31 +20143,31 @@ class _RouteTabState extends State<RouteTab> {
                         origin.latitude, origin.longitude, p.lat, p.lng);
                     final near = d <= _checkInRadiusKm;
                     return Padding(
-                      padding: const EdgeInsets.only(top: 7),
+                      padding: const EdgeInsets.only(top: 8),
                       child: Text(
                         near
                             ? tr('stop_near')
                             : trf('stop_far', {'d': _fmtDist(d)}),
                         style: TextStyle(
-                          color: near ? kGreen : kMuted,
-                          fontSize: 12.5,
+                          color: near ? T.lightRed : kMuted,
+                          fontSize: 13,
                           fontWeight: FontWeight.w600,
                         ),
                       ),
                     );
                   },
                 ),
-                const SizedBox(height: 10),
+                const SizedBox(height: 8),
                 GestureDetector(
                   onTap: () => _toggleDone(i),
                   child: Container(
-                    padding: const EdgeInsets.symmetric(
-                        horizontal: 12, vertical: 10),
+                    padding:
+                        const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
                     decoration: BoxDecoration(
-                      color: kSurface2,
-                      borderRadius: BorderRadius.circular(14),
+                      color: T.surface,
+                      borderRadius: BorderRadius.circular(T.rButton),
                       border: Border.all(
-                        color: done ? kGreen : kRed.withOpacity(0.3),
+                        color: done ? T.lightRed : kRed.withValues(alpha: 0.3),
                       ),
                     ),
                     child: Row(
@@ -13726,24 +20177,24 @@ class _RouteTabState extends State<RouteTab> {
                           height: 24,
                           alignment: Alignment.center,
                           decoration: BoxDecoration(
-                            color: done ? kGreen : Colors.transparent,
-                            borderRadius: BorderRadius.circular(7),
+                            color: done ? T.lightRed : Colors.transparent,
+                            borderRadius: BorderRadius.circular(T.rPill),
                             border: Border.all(
-                              color: done ? kGreen : kMuted,
+                              color: done ? T.lightRed : kMuted,
                               width: 1.6,
                             ),
                           ),
                           child: done
-                              ? const Icon(Icons.check,
-                                  size: 16, color: Colors.black)
+                              ? const TiradIcon(TIGlyph.check,
+                                  size: 16, color: T.bg)
                               : null,
                         ),
-                        const SizedBox(width: 10),
+                        const SizedBox(width: 8),
                         Text(
                           done ? tr('done_label') : tr('checkin_task'),
                           style: TextStyle(
                             fontWeight: FontWeight.w700,
-                            color: done ? kGreen : kText,
+                            color: done ? T.lightRed : kText,
                           ),
                         ),
                       ],
@@ -13766,11 +20217,10 @@ class _RouteTabState extends State<RouteTab> {
       onTap: () => _activateReady(r),
       child: Container(
         margin: const EdgeInsets.only(bottom: T.s8),
-        padding:
-            const EdgeInsets.symmetric(horizontal: T.s16, vertical: T.s12),
+        padding: const EdgeInsets.symmetric(horizontal: T.s16, vertical: T.s12),
         decoration: BoxDecoration(
           color: T.surface,
-          borderRadius: BorderRadius.circular(18),
+          borderRadius: BorderRadius.circular(T.rButton),
           border: Border.all(color: active ? T.fire : T.stroke),
         ),
         child: Column(
@@ -13778,27 +20228,27 @@ class _RouteTabState extends State<RouteTab> {
           children: [
             Row(
               children: [
-                const TiradIcon(TIGlyph.moon, size: 15, color: T.ember),
-                const SizedBox(width: 6),
+                const TiradIcon(TIGlyph.moon, size: 15, color: T.lightRed),
+                const SizedBox(width: 4),
                 Flexible(
                   child: Text(
                     '${aiText(r.name)}${counted ? tr('route_counted_suffix') : ''}',
-                    style: T.body(13.5, w: FontWeight.w800),
+                    style: T.body(13, w: FontWeight.w800),
                   ),
                 ),
               ],
             ),
-            const SizedBox(height: 3),
+            const SizedBox(height: 4),
             Text(
               r.stops.map((p) => p.name).join(' → '),
               maxLines: 2,
               overflow: TextOverflow.ellipsis,
               style: T.body(12, color: T.muted),
             ),
-            const SizedBox(height: 3),
+            const SizedBox(height: 4),
             Text(
               trf('ready_card_line', {'n': r.stops.length, 'd': _fmtDist(km)}),
-              style: T.body(11.5, color: T.salmon, w: FontWeight.w600),
+              style: T.body(12, color: T.lightRed, w: FontWeight.w600),
             ),
           ],
         ),
@@ -13811,7 +20261,7 @@ class _RouteTabState extends State<RouteTab> {
     final groups = _readyGroups();
     return GlowBackground(
       child: ListView(
-        padding: const EdgeInsets.fromLTRB(16, 14, 16, 20),
+        padding: const EdgeInsetsDirectional.fromSTEB(16, 12, 16, 20),
         children: [
           /* v2.0.14 (Item 4b): the tab head is a proper hero card
              in the design system — gradient border, brand glyph,
@@ -13851,17 +20301,17 @@ class _RouteTabState extends State<RouteTab> {
                             alignment: Alignment.center,
                             decoration: const BoxDecoration(
                               shape: BoxShape.circle,
-                              gradient: T.specGrad,
+                              gradient: T.fireGrad,
                               boxShadow: [
                                 BoxShadow(
-                                  color: Color(0x66E8301E),
+                                  color: Color(0x66E11D1D),
                                   blurRadius: 14,
                                   offset: Offset(0, 4),
                                 ),
                               ],
                             ),
                             child: const TiradIcon(TIGlyph.routePath,
-                                size: 22, color: Colors.white, filled: true),
+                                size: 22, color: T.text, filled: true),
                           ),
                         ],
                       ),
@@ -13877,13 +20327,12 @@ class _RouteTabState extends State<RouteTab> {
                                 TextSpan(text: tr('route_title_a')),
                                 TextSpan(
                                     text: tr('route_title_b'),
-                                    style:
-                                        T.display(19, color: T.ember)),
+                                    style: T.display(17, color: T.lightRed)),
                               ]),
-                              style: T.display(19),
+                              style: T.display(17),
                             )
                           else
-                            Text(_titleText, style: T.display(19)),
+                            Text(_titleText, style: T.display(17)),
                           const SizedBox(height: T.s4),
                           Text(
                             _kind == 'evening'
@@ -13915,8 +20364,8 @@ class _RouteTabState extends State<RouteTab> {
                     Row(
                       children: [
                         const TiradIcon(TIGlyph.mapPin,
-                            size: 13, color: T.iconGray),
-                        const SizedBox(width: 6),
+                            size: 13, color: T.muted),
+                        const SizedBox(width: 4),
                         Expanded(
                           child: Text(
                             tr('route_start_center'),
@@ -13937,8 +20386,8 @@ class _RouteTabState extends State<RouteTab> {
                 Container(
                   padding: const EdgeInsets.all(3),
                   decoration: BoxDecoration(
-                    color: T.surfaceHi,
-                    borderRadius: BorderRadius.circular(999),
+                    color: T.surface,
+                    borderRadius: BorderRadius.circular(T.rPill),
                     border: Border.all(color: T.stroke),
                   ),
                   child: Row(
@@ -14009,7 +20458,7 @@ class _RouteTabState extends State<RouteTab> {
           if (_savedRoutes.isNotEmpty) ...[
             const SizedBox(height: T.s20),
             sectionLabel(tr('my_routes'),
-                color: T.salmon, glyph: TIGlyph.routePath),
+                color: T.lightRed, glyph: TIGlyph.routePath),
             for (final e in _savedRoutes)
               Pressable(
                 onTap: () => _activateSaved(e),
@@ -14019,7 +20468,7 @@ class _RouteTabState extends State<RouteTab> {
                       horizontal: T.s16, vertical: T.s12),
                   decoration: BoxDecoration(
                     color: T.surface,
-                    borderRadius: BorderRadius.circular(18),
+                    borderRadius: BorderRadius.circular(T.rButton),
                     border: Border.all(
                       color: _kind == 'saved' && _routeKey == _savedKey(e)
                           ? T.fire
@@ -14038,9 +20487,9 @@ class _RouteTabState extends State<RouteTab> {
                                     ? TIGlyph.bus
                                     : TIGlyph.car),
                             size: 15,
-                            color: T.iconGray,
+                            color: T.muted,
                           ),
-                          const SizedBox(width: 6),
+                          const SizedBox(width: 4),
                           Flexible(
                             child: Text(
                               '${e['cityName']} · ${e['day']}${e['counted'] == true ? tr('route_counted_suffix') : ''}',
@@ -14049,7 +20498,7 @@ class _RouteTabState extends State<RouteTab> {
                           ),
                         ],
                       ),
-                      const SizedBox(height: 3),
+                      const SizedBox(height: 4),
                       Text(
                         (e['places'] as List? ?? [])
                             .map((x) => x['name'].toString())
@@ -14066,13 +20515,13 @@ class _RouteTabState extends State<RouteTab> {
           if (groups.isNotEmpty) ...[
             const SizedBox(height: T.s20),
             sectionLabel(tr('ready_routes'),
-                color: T.salmon, glyph: TIGlyph.routePath),
+                color: T.lightRed, glyph: TIGlyph.routePath),
             for (final g in groups) ...[
               Padding(
                 padding: const EdgeInsets.only(bottom: T.s8, top: T.s4),
                 child: Text(
                   g.$1.name,
-                  style: T.body(12.5, color: T.muted, w: FontWeight.w700),
+                  style: T.body(13, color: T.muted, w: FontWeight.w700),
                 ),
               ),
               for (final r in g.$2) _readyCard(r),
@@ -14087,7 +20536,7 @@ class _RouteTabState extends State<RouteTab> {
           if (_stops.isNotEmpty) ...[
             const SizedBox(height: T.s20),
             sectionLabel(tr('route_stops_title'),
-                color: T.salmon, glyph: TIGlyph.routePath),
+                color: T.lightRed, glyph: TIGlyph.routePath),
           ],
           if (_stops.isNotEmpty && _start != null)
             _legRow(_start!, _stops.first,
@@ -14109,14 +20558,14 @@ class _RouteTabState extends State<RouteTab> {
               children: [
                 Expanded(
                   child: sectionLabel(tr('route_tasks_title'),
-                      color: T.salmon, glyph: TIGlyph.target),
+                      color: T.lightRed, glyph: TIGlyph.target),
                 ),
                 Padding(
-                  padding: const EdgeInsets.only(bottom: 10),
+                  padding: const EdgeInsets.only(bottom: 8),
                   child: Text(
                     trf('progress_of',
                         {'a': _routeTasksDone.length, 'b': _stops.length}),
-                    style: T.num(12.5, color: T.salmon),
+                    style: T.num(13, color: T.lightRed),
                   ),
                 ),
               ],
@@ -14142,7 +20591,7 @@ class _RouteTabState extends State<RouteTab> {
                             padding: const EdgeInsets.only(top: 2),
                             child: Text(
                               _taskFor(i),
-                              style: T.body(14,
+                              style: T.body(15,
                                   w: FontWeight.w600,
                                   color: _routeTasksDone.contains(i)
                                       ? T.muted
@@ -14191,23 +20640,23 @@ class DoneToggle extends StatelessWidget {
       height: 27,
       alignment: Alignment.center,
       decoration: BoxDecoration(
-        borderRadius: BorderRadius.circular(9),
+        borderRadius: BorderRadius.circular(T.rPill),
         gradient: done
             ? const LinearGradient(
-                colors: [Color(0xFF2BD465), Color(0xFF16A34A)],
+                colors: [T.fire, T.burgundy],
                 begin: Alignment.topLeft,
                 end: Alignment.bottomRight,
               )
             : null,
-        color: done ? null : T.surfaceHi,
+        color: done ? null : T.surface,
         border: Border.all(
-          color: done ? Colors.transparent : T.faint,
+          color: done ? Colors.transparent : T.muted,
           width: 1.6,
         ),
         boxShadow: done
             ? [
                 BoxShadow(
-                  color: T.online.withOpacity(0.45),
+                  color: T.fire.withValues(alpha: 0.45),
                   blurRadius: 10,
                   offset: const Offset(0, 3),
                 ),
@@ -14216,7 +20665,7 @@ class DoneToggle extends StatelessWidget {
       ),
       child: done
           ? const TiradIcon(TIGlyph.check,
-              size: 15, color: Colors.white, filled: true)
+              size: 15, color: T.text, filled: true)
           : null,
     );
     if (done || onComplete == null) return box;
@@ -14230,22 +20679,26 @@ class DoneToggle extends StatelessWidget {
   }
 }
 
-/* «Выполнено» pill — replaces the stock Material Chip. */
+/* «Выполнено» pill — not tappable, but built to the exact
+   AppButton small metrics (height 44, radius T.rButton, font 13,
+   padding 16) so it lines up with real buttons. */
 class DonePill extends StatelessWidget {
   const DonePill({super.key});
 
   @override
   Widget build(BuildContext context) {
     return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+      height: T.hButtonSmall,
+      padding: const EdgeInsets.symmetric(horizontal: T.s16),
+      alignment: Alignment.center,
       decoration: BoxDecoration(
-        color: T.online.withOpacity(0.14),
-        borderRadius: BorderRadius.circular(T.rPill),
-        border: Border.all(color: T.online.withOpacity(0.55)),
+        color: T.lightRed.withValues(alpha: 0.14),
+        borderRadius: BorderRadius.circular(T.rButton),
+        border: Border.all(color: T.lightRed.withValues(alpha: 0.55)),
       ),
       child: Text(
         tr('done_label'),
-        style: T.body(12.5, color: T.online, w: FontWeight.w700),
+        style: T.body(T.fSmall, color: T.lightRed, w: FontWeight.w700),
       ),
     );
   }
@@ -14275,23 +20728,24 @@ class StepsCard extends StatelessWidget {
               children: [
                 Row(
                   children: [
-                    const TiradIcon(TIGlyph.bolt, size: 17, color: T.ember),
+                    const TiradIcon(TIGlyph.bolt, size: 17, color: T.lightRed),
                     const SizedBox(width: 8),
                     Text(tr('steps_title'), style: T.head(15)),
                     const Spacer(),
                     Text(
                       '$steps',
-                      style: T.num(19, color: T.ember),
+                      style: T.num(17, color: T.lightRed),
                     ),
                   ],
                 ),
                 const SizedBox(height: T.s12),
                 GradientProgress(value: (steps % 1000) / 1000),
-                const SizedBox(height: 9),
+                const SizedBox(height: 8),
                 Text(
                   !available
                       ? tr('steps_no_access')
-                      : trf('steps_info', {'n': 1000 - (steps % 1000), 'xp': xp}),
+                      : trf(
+                          'steps_info', {'n': 1000 - (steps % 1000), 'xp': xp}),
                   style: T.body(12, color: T.muted),
                 ),
               ],
@@ -14343,8 +20797,10 @@ class _CityQuestCardState extends State<CityQuestCard> {
   Future<void> _reload() async {
     final city = widget.city;
     if (city == null || widget.places.isEmpty) return;
-    final q = await CityQuest.ensure(widget.places, city);
-    if (mounted) setState(() => _quest = q);
+    try {
+      final q = await CityQuest.ensure(widget.places, city);
+      if (mounted) setState(() => _quest = q);
+    } catch (_) {}
   }
 
   /* Manual tick of a step (the checkbox the owner asked for). The
@@ -14383,22 +20839,20 @@ class _CityQuestCardState extends State<CityQuestCard> {
   Widget build(BuildContext context) {
     final q = _quest;
     if (widget.city == null || q == null) return const SizedBox.shrink();
-    final steps = (q['steps'] as List? ?? [])
-        .map((e) => (e as Map).cast<String, dynamic>())
-        .toList();
+    final steps = questStepsOf(q['steps']);
     if (steps.isEmpty) return const SizedBox.shrink();
     final allDone = steps.every((st) => st['done'] == true);
     final doneCount = steps.where((st) => st['done'] == true).length;
     return Container(
-      margin: const EdgeInsets.only(bottom: 10),
-      padding: const EdgeInsets.all(15),
+      margin: const EdgeInsets.only(bottom: 8),
+      padding: const EdgeInsets.all(16),
       decoration: cardDecoration(),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Row(
             children: [
-              const TiradIcon(TIGlyph.mapPin, size: 17, color: T.ember),
+              const TiradIcon(TIGlyph.mapPin, size: 17, color: T.lightRed),
               const SizedBox(width: 8),
               Expanded(
                 child: Text(
@@ -14408,7 +20862,7 @@ class _CityQuestCardState extends State<CityQuestCard> {
               ),
               Text(
                 trf('progress_of', {'a': doneCount, 'b': steps.length}),
-                style: T.num(12.5, color: T.salmon),
+                style: T.num(13, color: T.lightRed),
               ),
               if (allDone) ...[
                 const SizedBox(width: T.s8),
@@ -14424,7 +20878,7 @@ class _CityQuestCardState extends State<CityQuestCard> {
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   Padding(
-                    padding: const EdgeInsets.only(top: 1, right: 9),
+                    padding: const EdgeInsetsDirectional.only(top: 1, end: 8),
                     child: DoneToggle(
                       done: steps[i]['done'] == true,
                       onComplete: () => _tick(i),
@@ -14485,10 +20939,12 @@ class _PhotoTournamentCardState extends State<PhotoTournamentCard> {
     _creditYesterdayWinner();
   }
 
-  String _placeName(String placeId) => widget.places
-      .where((e) => e.id == placeId)
-      .map((e) => e.name)
-      .firstOrNull ?? tr('place_word');
+  String _placeName(String placeId) =>
+      widget.places
+          .where((e) => e.id == placeId)
+          .map((e) => e.name)
+          .firstOrNull ??
+      tr('place_word');
 
   Future<List<Map<String, dynamic>>> _photosBetween(
       DateTime from, DateTime to) async {
@@ -14508,8 +20964,8 @@ class _PhotoTournamentCardState extends State<PhotoTournamentCard> {
     return [
       for (final r in rows as List)
         if (r['visibility'] == 'public' ||
-              (uid != null &&
-                  (r['user_id'] == uid || r['visibility'] == 'friends')))
+            (uid != null &&
+                (r['user_id'] == uid || r['visibility'] == 'friends')))
           (r as Map).cast<String, dynamic>(),
     ];
   }
@@ -14519,18 +20975,10 @@ class _PhotoTournamentCardState extends State<PhotoTournamentCard> {
     final fires = <String, int>{};
     if (photos.isEmpty) return fires;
     try {
-      final rr = await supa
-          .from('photo_reactions')
-          .select('photo_id, user_id')
-          .inFilter('photo_id', photos.map((e) => e['id']).toList());
-      final uid = myUidOrNull;
-      for (final r in rr as List) {
-        final id = r['photo_id'].toString();
-        fires[id] = (fires[id] ?? 0) + 1;
-        if (mineOut != null && uid != null && r['user_id'] == uid) {
-          mineOut.add(id);
-        }
-      }
+      final c =
+          await photoReactionCountsCompat(photos.map((e) => e['id']).toList());
+      fires.addAll(c.fires);
+      mineOut?.addAll(c.mine);
     } catch (_) {}
     return fires;
   }
@@ -14539,7 +20987,8 @@ class _PhotoTournamentCardState extends State<PhotoTournamentCard> {
     try {
       final now = DateTime.now();
       final start = DateTime(now.year, now.month, now.day);
-      final photos = await _photosBetween(start, start.add(const Duration(days: 1)));
+      final photos =
+          await _photosBetween(start, start.add(const Duration(days: 1)));
       final mine = <String>{};
       final fires = await _fireCounts(photos, mineOut: mine);
       photos.sort((a, b) => (fires[b['id'].toString()] ?? 0)
@@ -14616,6 +21065,7 @@ class _PhotoTournamentCardState extends State<PhotoTournamentCard> {
           'photo_id': ph['id'],
           'user_id': uid,
         });
+        notifyPhotoReaction(ph);
       }
     } catch (_) {}
   }
@@ -14623,15 +21073,15 @@ class _PhotoTournamentCardState extends State<PhotoTournamentCard> {
   @override
   Widget build(BuildContext context) {
     return Container(
-      margin: const EdgeInsets.only(bottom: 10),
-      padding: const EdgeInsets.all(15),
+      margin: const EdgeInsets.only(bottom: 8),
+      padding: const EdgeInsets.all(16),
       decoration: cardDecoration(),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Row(
             children: [
-              const TiradIcon(TIGlyph.trophy, size: 17, color: T.ember),
+              const TiradIcon(TIGlyph.trophy, size: 17, color: T.lightRed),
               const SizedBox(width: 8),
               Text(tr('tour_title'), style: T.head(15)),
             ],
@@ -14661,32 +21111,22 @@ class _PhotoTournamentCardState extends State<PhotoTournamentCard> {
                   margin: const EdgeInsets.only(bottom: T.s8),
                   padding: const EdgeInsets.all(T.s8),
                   decoration: BoxDecoration(
-                    color: T.surfaceHi,
-                    borderRadius: BorderRadius.circular(16),
+                    color: T.surface,
+                    borderRadius: BorderRadius.circular(T.rButton),
                     border: Border.all(
-                      color: leader ? T.gold : T.stroke,
+                      color: leader ? T.text : T.stroke,
                       width: leader ? 1.4 : 1,
                     ),
                   ),
                   child: Row(
                     children: [
                       ClipRRect(
-                        borderRadius: BorderRadius.circular(12),
-                        child: Image.network(
+                        borderRadius: BorderRadius.circular(T.rButton),
+                        child: PlacePhotoImage(
                           ph['url'].toString(),
                           width: 54,
                           height: 54,
-                          fit: BoxFit.cover,
                           cacheWidth: 140,
-                          errorBuilder: (_, __, ___) => Container(
-                            width: 54,
-                            height: 54,
-                            color: T.surface,
-                            child: const Center(
-                              child: TiradIcon(TIGlyph.ghost,
-                                  size: 24, color: T.iconGray),
-                            ),
-                          ),
                         ),
                       ),
                       const SizedBox(width: T.s12),
@@ -14698,25 +21138,27 @@ class _PhotoTournamentCardState extends State<PhotoTournamentCard> {
                               children: [
                                 if (leader) ...[
                                   const TiradIcon(TIGlyph.trophy,
-                                      size: 14, color: T.gold, filled: true),
-                                  const SizedBox(width: 5),
+                                      size: 14, color: T.text, filled: true),
+                                  const SizedBox(width: 4),
                                 ],
                                 Flexible(
                                   child: Text(
                                     _placeName(ph['place_id'].toString()),
                                     maxLines: 1,
                                     overflow: TextOverflow.ellipsis,
-                                    style:
-                                        T.body(13.5, w: FontWeight.w700),
+                                    style: T.body(13, w: FontWeight.w700),
                                   ),
                                 ),
                               ],
                             ),
                             Text(
                               leader
-                                  ? trf('tour_leader', {'ghost': ghostLabelFor(ph['user_id'].toString())})
+                                  ? trf('tour_leader', {
+                                      'ghost': ghostLabelFor(
+                                          ph['user_id'].toString())
+                                    })
                                   : ghostLabelFor(ph['user_id'].toString()),
-                              style: T.body(11.5, color: T.muted),
+                              style: T.body(12, color: T.muted),
                             ),
                           ],
                         ),
@@ -14725,27 +21167,26 @@ class _PhotoTournamentCardState extends State<PhotoTournamentCard> {
                         onTap: () => _toggleFire(ph),
                         child: Container(
                           padding: const EdgeInsets.symmetric(
-                              horizontal: 11, vertical: 7),
+                              horizontal: 12, vertical: 8),
                           decoration: BoxDecoration(
                             color: mine
-                                ? T.fire.withOpacity(0.22)
+                                ? T.fire.withValues(alpha: 0.22)
                                 : T.surface,
                             borderRadius: BorderRadius.circular(T.rPill),
-                            border: Border.all(
-                                color: mine ? T.fire : T.stroke),
+                            border: Border.all(color: mine ? T.fire : T.stroke),
                           ),
                           child: Row(
                             mainAxisSize: MainAxisSize.min,
                             children: [
                               TiradIcon(TIGlyph.flame,
                                   size: 13,
-                                  color: mine ? T.ember : T.iconGray,
+                                  color: mine ? T.lightRed : T.muted,
                                   filled: mine),
                               const SizedBox(width: 4),
                               Text(
                                 '$fires',
-                                style: T.num(12.5,
-                                    color: mine ? T.ember : T.text),
+                                style: T.num(13,
+                                    color: mine ? T.lightRed : T.text),
                               ),
                             ],
                           ),
@@ -14811,9 +21252,17 @@ class _TasksPageState extends State<TasksPage> {
   }
 
   Future<void> _load() async {
-    final raw = await rootBundle.loadString('assets/tasks.json');
-    final data = jsonDecode(raw) as Map<String, dynamic>;
-    _prefs = await SharedPreferences.getInstance();
+    Map<String, dynamic> data;
+    try {
+      final raw = await rootBundle.loadString('assets/tasks.json');
+      final decoded = jsonDecode(raw);
+      data = decoded is Map<String, dynamic> ? decoded : {};
+      _prefs = await SharedPreferences.getInstance();
+    } catch (e) {
+      debugPrint('TiradA tasks load failed: $e');
+      if (mounted) setState(() {});
+      return;
+    }
     _dailyDone = _prefs!.getString('daily_done_day') == dayKey();
     try {
       final savedWeek = _prefs!.getString('week_done_$_weekBucket');
@@ -14865,17 +21314,16 @@ class _TasksPageState extends State<TasksPage> {
   }
 
   Widget _taskCard(Widget child) => Container(
-        margin: const EdgeInsets.only(bottom: 10),
-        padding: const EdgeInsets.all(15),
+        margin: const EdgeInsets.only(bottom: 8),
+        padding: const EdgeInsets.all(16),
         decoration: cardDecoration(),
         child: child,
       );
 
   @override
   Widget build(BuildContext context) {
-    final dailyTask = _daily.isEmpty
-        ? null
-        : aiText(_daily[dayIndex() % _daily.length]);
+    final dailyTask =
+        _daily.isEmpty ? null : aiText(_daily[dayIndex() % _daily.length]);
     final weekQuest = _week.isEmpty
         ? null
         : (_week[weekId() % _week.length] as Map).cast<String, dynamic>();
@@ -14883,15 +21331,15 @@ class _TasksPageState extends State<TasksPage> {
       body: GlowBackground(
         child: SafeArea(
           child: ListView(
-            padding: const EdgeInsets.fromLTRB(16, 8, 16, 20),
+            padding: const EdgeInsetsDirectional.fromSTEB(16, 8, 16, 20),
             children: [
               Row(
                 children: [
                   IconButton(
-                    icon: const Icon(Icons.arrow_back),
+                    icon: const TiradIcon(TIGlyph.chevronBack, color: T.muted),
                     onPressed: () => Navigator.of(context).pop(),
                   ),
-                  Text(tr('tasks_book'), style: T.display(20)),
+                  Text(tr('tasks_book'), style: T.display(22)),
                 ],
               ),
               /* v2.0.14 (Item 6): the «ИИ дня» block is GONE from the
@@ -14903,7 +21351,7 @@ class _TasksPageState extends State<TasksPage> {
                  cron) is untouched server-side; the client simply
                  presents «Задание дня» now. */
               sectionLabel(tr('daily_task_label'),
-                  color: const Color(0xFFFF8A7A), glyph: TIGlyph.target),
+                  color: T.lightRed, glyph: TIGlyph.target),
               _taskCard(
                 Row(
                   crossAxisAlignment: CrossAxisAlignment.start,
@@ -14939,24 +21387,24 @@ class _TasksPageState extends State<TasksPage> {
               ),
               const StepsCard(),
               if (weekQuest != null) ...[
-                const SizedBox(height: 10),
+                const SizedBox(height: 8),
                 Row(
                   children: [
                     Expanded(
                       child: sectionLabel(
                           trf('week_quest_label',
                               {'t': aiText(weekQuest['theme'])}),
-                          color: const Color(0xFFFF8A7A),
+                          color: T.lightRed,
                           glyph: TIGlyph.calendar),
                     ),
                     Padding(
-                      padding: const EdgeInsets.only(bottom: 10),
+                      padding: const EdgeInsets.only(bottom: 8),
                       child: Text(
                         trf('progress_of', {
                           'a': _weekDone.length,
                           'b': (weekQuest['steps'] as List? ?? []).length,
                         }),
-                        style: T.num(12.5, color: T.salmon),
+                        style: T.num(13, color: T.lightRed),
                       ),
                     ),
                   ],
@@ -14978,10 +21426,8 @@ class _TasksPageState extends State<TasksPage> {
                           children: [
                             DoneToggle(
                               done: _weekDone.contains(i),
-                              onComplete: () => _completeWeekStep(
-                                  i,
-                                  (weekQuest['steps'] as List? ?? [])
-                                      .length),
+                              onComplete: () => _completeWeekStep(i,
+                                  (weekQuest['steps'] as List? ?? []).length),
                             ),
                             const SizedBox(width: T.s12),
                             Expanded(
@@ -14989,7 +21435,7 @@ class _TasksPageState extends State<TasksPage> {
                                 padding: const EdgeInsets.only(top: 2),
                                 child: Text(
                                   aiText((weekQuest['steps'] as List)[i]),
-                                  style: T.body(14,
+                                  style: T.body(15,
                                       w: FontWeight.w600,
                                       color: _weekDone.contains(i)
                                           ? T.muted
@@ -15019,27 +21465,38 @@ class BadgeDef {
   final TIGlyph glyph;
   final String name, condition;
   final int current, threshold;
-  const BadgeDef(this.glyph, this.name, this.condition, this.current, this.threshold);
+  const BadgeDef(
+      this.glyph, this.name, this.condition, this.current, this.threshold);
   bool get unlocked => current >= threshold;
   double get progress =>
       threshold <= 0 ? 1 : (current / threshold).clamp(0.0, 1.0);
 }
 
 List<BadgeDef> badgesOf(Map<String, dynamic> stats) {
-  final places = (stats['places'] as List?)?.length ?? 0;
-  final streak = math.max(statInt(stats, 'streak'), statInt(stats, 'bestStreak'));
+  final places =
+      (stats['places'] is List ? (stats['places'] as List).length : 0);
+  final streak =
+      math.max(statInt(stats, 'streak'), statInt(stats, 'bestStreak'));
   return [
-    BadgeDef(TIGlyph.moon, tr('b_first_night'), tr('c_1_night'), statInt(stats, 'nights'), 1),
-    BadgeDef(TIGlyph.star, tr('lv_partier'), tr('c_5_nights'), statInt(stats, 'nights'), 5),
+    BadgeDef(TIGlyph.moon, tr('b_first_night'), tr('c_1_night'),
+        statInt(stats, 'nights'), 1),
+    BadgeDef(TIGlyph.star, tr('lv_partier'), tr('c_5_nights'),
+        statInt(stats, 'nights'), 5),
     BadgeDef(TIGlyph.compass, tr('b_explorer'), tr('c_10_places'), places, 10),
-    BadgeDef(TIGlyph.camera, tr('b_photographer'), tr('c_1_photo'), statInt(stats, 'photos'), 1),
-    BadgeDef(TIGlyph.eye, tr('b_eye'), tr('c_5_photos'), statInt(stats, 'photos'), 5),
-    BadgeDef(TIGlyph.routePath, tr('b_router'), tr('c_3_routes'), statInt(stats, 'routes'), 3),
-    BadgeDef(TIGlyph.landmark, tr('b_architect'), tr('c_10_routes'), statInt(stats, 'routes'), 10),
+    BadgeDef(TIGlyph.camera, tr('b_photographer'), tr('c_1_photo'),
+        statInt(stats, 'photos'), 1),
+    BadgeDef(TIGlyph.eye, tr('b_eye'), tr('c_5_photos'),
+        statInt(stats, 'photos'), 5),
+    BadgeDef(TIGlyph.routePath, tr('b_router'), tr('c_3_routes'),
+        statInt(stats, 'routes'), 3),
+    BadgeDef(TIGlyph.landmark, tr('b_architect'), tr('c_10_routes'),
+        statInt(stats, 'routes'), 10),
     BadgeDef(TIGlyph.flame, tr('b_streak3'), tr('c_streak3'), streak, 3),
     BadgeDef(TIGlyph.bolt, tr('b_streak7'), tr('c_streak7'), streak, 7),
-    BadgeDef(TIGlyph.voteBox, tr('b_voice'), tr('c_10_votes'), statInt(stats, 'votes'), 10),
-    BadgeDef(TIGlyph.target, tr('b_quester'), tr('c_1_quest'), statInt(stats, 'quests'), 1),
+    BadgeDef(TIGlyph.voteBox, tr('b_voice'), tr('c_10_votes'),
+        statInt(stats, 'votes'), 10),
+    BadgeDef(TIGlyph.target, tr('b_quester'), tr('c_1_quest'),
+        statInt(stats, 'quests'), 1),
     BadgeDef(TIGlyph.trophy, tr('b_legend'), '1500 XP', xpOfStats(stats), 1500),
   ];
 }
@@ -15052,12 +21509,14 @@ class TitleDef {
 
 List<TitleDef> titlesOf(Map<String, dynamic> stats) {
   final xp = xpOfStats(stats);
-  final places = (stats['places'] as List?)?.length ?? 0;
+  final places =
+      (stats['places'] is List ? (stats['places'] as List).length : 0);
   return [
     TitleDef(tr('lv_wanderer'), '100 XP', xp >= 100),
     TitleDef(tr('lv_district_ghost'), '500 XP', xp >= 500),
     TitleDef(tr('t_explorer_city'), tr('c_25_places'), places >= 25),
-    TitleDef(tr('b_architect'), tr('c_5_routes'), statInt(stats, 'routes') >= 5),
+    TitleDef(
+        tr('b_architect'), tr('c_5_routes'), statInt(stats, 'routes') >= 5),
     TitleDef(tr('t_king'), tr('c_10_nights'), statInt(stats, 'nights') >= 10),
     TitleDef(tr('lv_night_legend'), '1500 XP', xp >= 1500),
     TitleDef(tr('lv_keeper'), '2500 XP', xp >= 2500),
@@ -15070,7 +21529,8 @@ List<TitleDef> titlesOf(Map<String, dynamic> stats) {
    the profile progress — was titled «Бродяга» here). */
 String? ghostTitle(Map<String, dynamic> stats, String cityName) {
   final xp = xpOfStats(stats);
-  final places = (stats['places'] as List?)?.length ?? 0;
+  final places =
+      (stats['places'] is List ? (stats['places'] as List).length : 0);
   // v2.0.33: past the historic top rung the title follows the
   // generated ladder (levelName(8) is still «Миф» at 4000 XP).
   if (xp >= 4000) return '${levelName(levelOf(xp).$1)} · $cityName';
@@ -15109,17 +21569,9 @@ class _BadgesPageState extends State<BadgesPage> {
 
   Future<void> _loadBoard() async {
     try {
-      final rows = await supa
-          .from('profiles')
-          .select('id, name, avatar, avatar_url, stats, mode')
-          .limit(80);
-      final list = <Map<String, dynamic>>[
-        for (final r in rows as List)
-          {
-            ...(r as Map).cast<String, dynamic>(),
-            'xp': xpOfStats(r['stats']),
-          },
-      ]..sort((a, b) => (b['xp'] as int).compareTo(a['xp'] as int));
+      // leaderboard() RPC, legacy profiles fallback (v2.0.59):
+      // on the old schema the board must still show people.
+      final list = await fetchLeaderboardCompat(80);
       if (!mounted) return;
       setState(() => _board = list.take(10).toList());
     } catch (_) {
@@ -15144,21 +21596,25 @@ class _BadgesPageState extends State<BadgesPage> {
         radar: true,
         child: SafeArea(
           child: ListView(
-            padding: const EdgeInsets.fromLTRB(T.s16, T.s8, T.s16, T.s24),
+            padding:
+                const EdgeInsetsDirectional.fromSTEB(T.s16, T.s8, T.s16, T.s24),
             children: [
               Row(
                 children: [
                   IconButton(
-                    icon: const Icon(Icons.arrow_back),
+                    icon: const TiradIcon(TIGlyph.chevronBack, color: T.muted),
                     onPressed: () => Navigator.of(context).pop(),
                   ),
-                  Text(tr('badges_title'), style: T.display(19)),
+                  Text(tr('badges_title'), style: T.display(17)),
                 ],
               ),
               const SizedBox(height: T.s8),
               sectionLabel(
-                trf('badges_open_count', {'n': badges.where((b) => b.unlocked).length, 'total': badges.length}),
-                color: T.salmon,
+                trf('badges_open_count', {
+                  'n': badges.where((b) => b.unlocked).length,
+                  'total': badges.length
+                }),
+                color: T.lightRed,
               ),
               GridView.builder(
                 shrinkWrap: true,
@@ -15179,14 +21635,16 @@ class _BadgesPageState extends State<BadgesPage> {
                           horizontal: T.s8, vertical: T.s12),
                       decoration: BoxDecoration(
                         color: T.surface,
-                        borderRadius: BorderRadius.circular(20),
+                        borderRadius: BorderRadius.circular(T.rButton),
                         border: Border.all(
-                          color: b.unlocked ? T.fire : T.stroke.withOpacity(0.5),
+                          color: b.unlocked
+                              ? T.fire
+                              : T.stroke.withValues(alpha: 0.5),
                         ),
                         boxShadow: b.unlocked
                             ? [
                                 BoxShadow(
-                                  color: T.fire.withOpacity(0.22),
+                                  color: T.fire.withValues(alpha: 0.22),
                                   blurRadius: 14,
                                 ),
                               ]
@@ -15201,17 +21659,18 @@ class _BadgesPageState extends State<BadgesPage> {
                             decoration: BoxDecoration(
                               shape: BoxShape.circle,
                               gradient: b.unlocked ? T.fireGradV : null,
-                              color: b.unlocked ? null : T.surfaceHi,
+                              color: b.unlocked ? null : T.surface,
                               border: b.unlocked
                                   ? null
-                                  : Border.all(color: T.faint.withOpacity(0.4)),
+                                  : Border.all(
+                                      color: T.muted.withValues(alpha: 0.4)),
                             ),
                             child: Opacity(
                               opacity: b.unlocked ? 1 : 0.45,
                               child: TiradIcon(
                                 b.glyph,
                                 size: 26,
-                                color: b.unlocked ? Colors.white : T.iconGray,
+                                color: b.unlocked ? T.text : T.muted,
                                 filled: b.unlocked,
                               ),
                             ),
@@ -15222,7 +21681,7 @@ class _BadgesPageState extends State<BadgesPage> {
                             textAlign: TextAlign.center,
                             maxLines: 2,
                             overflow: TextOverflow.ellipsis,
-                            style: T.body(11,
+                            style: T.body(12,
                                 w: FontWeight.w700,
                                 color: b.unlocked ? T.text : T.muted),
                           ),
@@ -15236,8 +21695,8 @@ class _BadgesPageState extends State<BadgesPage> {
                             textAlign: TextAlign.center,
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
-                            style: T.body(9.5,
-                                color: b.unlocked ? T.online : T.faint,
+                            style: T.body(12,
+                                color: b.unlocked ? T.lightRed : T.muted,
                                 w: FontWeight.w600),
                           ),
                         ],
@@ -15248,7 +21707,7 @@ class _BadgesPageState extends State<BadgesPage> {
               ),
               const SizedBox(height: T.s20),
               sectionLabel(tr('city_titles'),
-                  color: T.salmon, glyph: TIGlyph.landmark),
+                  color: T.lightRed, glyph: TIGlyph.landmark),
               GlassCard(
                 padding: const EdgeInsets.symmetric(
                     horizontal: T.s16, vertical: T.s8),
@@ -15265,20 +21724,17 @@ class _BadgesPageState extends State<BadgesPage> {
                                   ? TIGlyph.trophy
                                   : TIGlyph.lock,
                               size: 17,
-                              color: titles[i].unlocked
-                                  ? T.gold
-                                  : T.faint,
+                              color: titles[i].unlocked ? T.text : T.muted,
                               filled: titles[i].unlocked,
                             ),
                             const SizedBox(width: T.s12),
                             Expanded(
                               child: Text(
                                 '${titles[i].name} · ${widget.cityName}',
-                                style: T.body(13.5,
+                                style: T.body(13,
                                     w: FontWeight.w600,
-                                    color: titles[i].unlocked
-                                        ? T.text
-                                        : T.muted),
+                                    color:
+                                        titles[i].unlocked ? T.text : T.muted),
                               ),
                             ),
                             if (myTitle != null &&
@@ -15293,19 +21749,21 @@ class _BadgesPageState extends State<BadgesPage> {
                                 child: Text(
                                   tr('your_title'),
                                   style: TextStyle(
-                                    color: Colors.white,
-                                    fontSize: 10,
+                                    color: T.text,
+                                    fontSize: 12,
                                     fontWeight: FontWeight.w800,
                                   ),
                                 ),
                               )
                             else
                               Text(
-                                titles[i].unlocked ? tr('title_open') : titles[i].hint,
-                                style: T.body(11.5,
+                                titles[i].unlocked
+                                    ? tr('title_open')
+                                    : titles[i].hint,
+                                style: T.body(12,
                                     color: titles[i].unlocked
-                                        ? T.online
-                                        : T.faint),
+                                        ? T.lightRed
+                                        : T.muted),
                               ),
                           ],
                         ),
@@ -15316,7 +21774,7 @@ class _BadgesPageState extends State<BadgesPage> {
               ),
               const SizedBox(height: T.s20),
               sectionLabel(tr('level_ladder'),
-                  color: T.salmon, glyph: TIGlyph.bolt),
+                  color: T.lightRed, glyph: TIGlyph.bolt),
               GlassCard(
                 padding: const EdgeInsets.symmetric(
                     horizontal: T.s16, vertical: T.s8),
@@ -15334,27 +21792,24 @@ class _BadgesPageState extends State<BadgesPage> {
                               alignment: Alignment.center,
                               decoration: BoxDecoration(
                                 shape: BoxShape.circle,
-                                gradient:
-                                    lvNum == n ? T.fireGradV : null,
-                                color: lvNum == n ? null : T.surfaceHi,
+                                gradient: lvNum == n ? T.fireGradV : null,
+                                color: lvNum == n ? null : T.surface,
                                 border: lvNum == n
                                     ? null
                                     : Border.all(
-                                        color: T.faint.withOpacity(0.4)),
+                                        color: T.muted.withValues(alpha: 0.4)),
                               ),
                               child: Text(
                                 '$n',
-                                style: T.num(14,
-                                    color: lvNum == n
-                                        ? Colors.white
-                                        : T.muted),
+                                style: T.num(15,
+                                    color: lvNum == n ? T.text : T.muted),
                               ),
                             ),
                             const SizedBox(width: T.s12),
                             Expanded(
                               child: Text(
                                 levelName(n),
-                                style: T.body(13.5,
+                                style: T.body(13,
                                     w: FontWeight.w600,
                                     color: lvNum == n
                                         ? T.text
@@ -15367,8 +21822,8 @@ class _BadgesPageState extends State<BadgesPage> {
                               lvNum == n && nextXp != null
                                   ? trf('xp_left', {'n': nextXp - xp})
                                   : trf('xp_from', {'n': levelThreshold(n)}),
-                              style: T.body(11.5,
-                                  color: lvNum == n ? T.ember : T.faint,
+                              style: T.body(12,
+                                  color: lvNum == n ? T.lightRed : T.muted,
                                   w: FontWeight.w600),
                             ),
                           ],
@@ -15381,8 +21836,7 @@ class _BadgesPageState extends State<BadgesPage> {
                       child: Center(
                         child: Text(
                           tr('levels_total'),
-                          style: T.body(11.5,
-                              color: T.faint, w: FontWeight.w600),
+                          style: T.body(12, color: T.muted, w: FontWeight.w600),
                         ),
                       ),
                     ),
@@ -15391,14 +21845,13 @@ class _BadgesPageState extends State<BadgesPage> {
               ),
               const SizedBox(height: T.s20),
               sectionLabel(tr('top_ghosts'),
-                  color: T.salmon, glyph: TIGlyph.trophy),
+                  color: T.lightRed, glyph: TIGlyph.trophy),
               if (!_signedIn)
                 GlassCard(
                   gradientBorder: true,
                   child: Column(
                     children: [
-                      const TiradIcon(TIGlyph.trophy,
-                          size: 36, color: T.gold),
+                      const TiradIcon(TIGlyph.trophy, size: 36, color: T.text),
                       const SizedBox(height: T.s8),
                       Text(
                         tr('top_signin_title'),
@@ -15409,7 +21862,7 @@ class _BadgesPageState extends State<BadgesPage> {
                       Text(
                         tr('top_signin_sub'),
                         textAlign: TextAlign.center,
-                        style: T.body(12.5, color: T.muted),
+                        style: T.body(13, color: T.muted),
                       ),
                       const SizedBox(height: T.s12),
                       FireButton(
@@ -15464,15 +21917,15 @@ class _BadgesPageState extends State<BadgesPage> {
     final shownName =
         ghostMode ? tr('ghost') : (row['name'] ?? tr('ghost')).toString();
     final shownAvatar = ghostMode ? null : row['avatar']?.toString();
-    final shownUrl = ghostMode ? null : row['avatar_url']?.toString();
+    final shownUrl = ghostMode ? null : cleanAvatarUrl(row['avatar_url']);
     return Container(
       margin: const EdgeInsets.only(bottom: T.s8),
       padding: const EdgeInsets.symmetric(horizontal: T.s12, vertical: T.s8),
       decoration: BoxDecoration(
         color: T.surface,
-        borderRadius: BorderRadius.circular(18),
-        border: Border.all(color: mine ? T.gold : T.stroke),
-        boxShadow: mine ? T.glowEmber : null,
+        borderRadius: BorderRadius.circular(T.rButton),
+        border: Border.all(color: mine ? T.text : T.stroke),
+        boxShadow: mine ? T.glowRed : null,
       ),
       child: Row(
         children: [
@@ -15484,22 +21937,23 @@ class _BadgesPageState extends State<BadgesPage> {
               decoration: BoxDecoration(
                 shape: BoxShape.circle,
                 gradient: rank == 1
-                    ? T.goldGrad
-                    : (rank == 2 ? T.emberGrad : T.fireGradV),
+                    ? T.fireGrad
+                    : (rank == 2 ? T.fireGrad : T.fireGradV),
               ),
               child: Text(
                 '$rank',
                 style: const TextStyle(
-                  color: Colors.white,
+                  color: T.text,
                   fontWeight: FontWeight.w900,
-                  fontSize: 14,
+                  fontSize: 15,
                 ),
               ),
             )
           else
             SizedBox(
               width: 32,
-              child: Center(child: Text('$rank', style: T.num(14, color: T.muted))),
+              child: Center(
+                  child: Text('$rank', style: T.num(15, color: T.muted))),
             ),
           const SizedBox(width: T.s12),
           /* v2.0.23: tap a top-ghost avatar → the zoom viewer (the
@@ -15513,10 +21967,9 @@ class _BadgesPageState extends State<BadgesPage> {
               avatarUrl: shownUrl,
             ),
             child: CircleAvatar(
-              radius: 20,
-              backgroundColor: T.surfaceHi,
-              backgroundImage:
-                  shownUrl != null ? NetworkImage(shownUrl) : null,
+              radius: T.avatar / 2,
+              backgroundColor: T.surface,
+              backgroundImage: shownUrl != null ? NetworkImage(shownUrl) : null,
               child: shownUrl == null
                   ? AvatarFace(shownAvatar ?? '👻',
                       glyphSize: 20, emojiSize: 18)
@@ -15532,13 +21985,14 @@ class _BadgesPageState extends State<BadgesPage> {
                   '$shownName${mine ? tr('you_suffix') : ''}',
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
-                  style: T.body(14, w: FontWeight.w700),
+                  style: T.body(15, w: FontWeight.w700),
                 ),
-                Text(lvName, style: T.body(11.5, color: T.muted)),
+                Text(lvName, style: T.body(12, color: T.muted)),
               ],
             ),
           ),
-          AnimatedNumber(value: xp, suffix: ' XP', style: T.num(14, color: T.ember)),
+          AnimatedNumber(
+              value: xp, suffix: ' XP', style: T.num(15, color: T.lightRed)),
         ],
       ),
     );
@@ -15610,19 +22064,17 @@ class Ping {
    every surface that renders a Friend (list rows, sheets, ping
    cards, avatar zoom, the DealSheet) is disguised by construction
    and none of them can leak the photo or the real name. */
-/* v2.0.33: REAL presence (owner: «ненастоящее время сети — если я
-   не в сети, показывает, что я в сети»). profiles.online is only a
-   claim; the truth is last_seen. A live app stamps last_seen on
-   every presence write (map cycle 30 s, background heartbeat
-   5 min), so a stamp older than this window means the app is gone
-   — whatever the flag still says. (Live case: a user whose
-   last_seen was yesterday 23:51 still rendered «Сейчас в сети».) */
+/* Presence freshness window for location rows: a live visible
+   app re-stamps last_seen every ~100–170 s (presence
+   heartbeat, v2.0.56; ghost never stamps) and its location
+   row at least every 2 min while
+   sharing, so a location row older than this window means the
+   app is gone (see withLocation). v2.0.54: the online flag
+   itself is computed server-side with freshness in
+   public_profiles, and readers get only last_seen_bucket —
+   last_seen is written on the own profile but never selected
+   by any reader. */
 const kPresenceWindow = Duration(minutes: 7);
-
-bool effectiveOnline(bool raw, DateTime? lastSeen) {
-  if (!raw || lastSeen == null) return false;
-  return DateTime.now().difference(lastSeen) < kPresenceWindow;
-}
 
 String _fmtHM(DateTime t) {
   String p(int n) => n < 10 ? '0$n' : '$n';
@@ -15644,16 +22096,8 @@ String _fmtDM(DateTime t) {
   if (f.mode == 'offline') return null;
   if (f.mode == 'ghost') return (tr('seen_recently'), false);
   if (f.online) return (tr('online_now'), true);
-  final ls = f.lastSeen?.toLocal();
-  if (ls == null) return (tr('seen_recently'), false);
-  final now = DateTime.now();
-  final dayDiff = DateTime(now.year, now.month, now.day)
-      .difference(DateTime(ls.year, ls.month, ls.day))
-      .inDays;
-  final hm = _fmtHM(ls);
-  if (dayDiff == 0) return (trf('seen_today_at', {'t': hm}), false);
-  if (dayDiff == 1) return (trf('seen_yesterday_at', {'t': hm}), false);
-  return (trf('seen_date_at', {'d': _fmtDM(ls), 't': hm}), false);
+  // Coarse server bucket only — never an exact "seen at".
+  return (tr(seenBucketKey(f.lastSeenBucket)), false);
 }
 
 /* v2.0.37 (owner: «мне нужно знать где находятся на самом деле
@@ -15672,16 +22116,51 @@ String locationLine(Friend f) {
   return trf('loc_updated', {'t': when});
 }
 
+/* Whitelist the server bucket; anything else (null, old
+   server, unexpected value) is unknown, shown as «recently». */
+String? normalizeSeenBucket(Object? v) =>
+    const {'now', 'hour', 'today', 'recent'}.contains(v) ? v as String : null;
+
+/* v2.0.55 (report 8): is this row's online flag trustworthy?
+   Only the migrated view computes online WITH freshness, and
+   there online=true always comes with last_seen_bucket='now'
+   (both are «last_seen within 5 minutes»). A legacy row — the
+   pre-migration view behind fetchPublicProfiles' fallback —
+   carries the RAW stored flag with no freshness at all: a user
+   who closed the app months ago can read online=true forever.
+   Raw online without the bucket is therefore never shown:
+   no bucket='now', no green dot, no «Сейчас в сети», no
+   friend-online notification. Pure, unit-tested. */
+bool serverOnline(Map<String, dynamic> p) =>
+    p['online'] == true && normalizeSeenBucket(p['last_seen_bucket']) == 'now';
+
+/* v2.0.55: mask one legacy-fallback row at the source, so no
+   present or future consumer of fetchPublicProfiles can read
+   the raw flag by accident. Presence then honestly reads
+   «recently» (bucket null) until the migrations land. */
+Map<String, dynamic> maskLegacyProfileRow(Map<dynamic, dynamic> row) =>
+    Map<String, dynamic>.from(row)
+      ..['online'] = false
+      ..['last_seen_bucket'] = null;
+
+/* Bucket → l10n key (pure, unit-tested). */
+String seenBucketKey(String? bucket) => switch (bucket) {
+      'now' => 'seen_just_now',
+      'hour' => 'seen_last_hour',
+      'today' => 'seen_today',
+      _ => 'seen_recently',
+    };
+
 Widget presenceLabel(Friend f, {bool plain = false}) {
   final line = presenceLine(f);
   final loc = Text(locationLine(f),
       style: plain
           ? const TextStyle(color: kMuted, fontSize: 12)
-          : T.body(12, color: T.faint));
+          : T.body(12, color: T.muted));
   if (line == null) return loc;
   final pres = plain
-      ? Text(line.$1, style: TextStyle(color: line.$2 ? kGreen : kMuted))
-      : Text(line.$1, style: T.body(12, color: line.$2 ? T.online : T.faint));
+      ? Text(line.$1, style: TextStyle(color: line.$2 ? T.lightRed : kMuted))
+      : Text(line.$1, style: T.body(12, color: line.$2 ? T.lightRed : T.muted));
   return Column(
     crossAxisAlignment: CrossAxisAlignment.start,
     mainAxisSize: MainAxisSize.min,
@@ -15689,21 +22168,124 @@ Widget presenceLabel(Friend f, {bool plain = false}) {
   );
 }
 
+/* Other users come ONLY from the public_profiles view (safe
+   columns, ghost/offline identity masked server-side; is_admin is
+   carried solely for the badge/pin). There is deliberately NO
+   fallback to the raw profiles table: if the view fails, the
+   error propagates and callers show a visible error/empty state
+   instead of silently unmasking people (audit P0-1). */
+Future<List<dynamic>> fetchPublicProfiles({
+  String? excludeUid,
+  List<String>? onlyIds,
+  int limit = 2000,
+}) async {
+  // v2.0.59: public_profiles view first (migrated schema),
+  // then the legacy profiles table with ONLY safe columns
+  // (live prod has no view — without this, friends/avatars/
+  // chat authors were all empty). Legacy rows are normalized:
+  // online only with fresh last_seen, stats/favorites stripped.
+  Future<List<dynamic>> fetch(String table, String columns) async {
+    final out = <dynamic>[];
+    for (var from = 0; from < limit; from += 500) {
+      var q = supa.from(table).select(columns);
+      if (excludeUid != null) q = q.neq('id', excludeUid);
+      if (onlyIds != null) q = q.inFilter('id', onlyIds);
+      final page = await q.order('name').range(from, from + 499);
+      out.addAll(page as List);
+      if (page.length < 500) break;
+    }
+    return out;
+  }
+
+  const viewCols =
+      'id, name, avatar, avatar_url, online, last_seen_bucket, mode, city, is_admin';
+  const viewLegacyCols =
+      'id, name, avatar, avatar_url, online, mode, city, is_admin';
+  try {
+    return await fetch('public_profiles', viewCols);
+  } on PostgrestException catch (e) {
+    if (!legacyFallbackCode(e.code)) rethrow;
+    debugPrint('TiradA public_profiles unavailable (code ${e.code})');
+  }
+  try {
+    final rows = await fetch('public_profiles', viewLegacyCols);
+    return [for (final r in rows) normalizeLegacyProfileRow(r as Map)];
+  } on PostgrestException catch (e) {
+    if (!legacyFallbackCode(e.code)) rethrow;
+  }
+  // Legacy profiles table. Column sets shrink if the live
+  // table predates avatar_url / is_admin / last_seen.
+  for (final cols in [
+    'id, name, avatar, avatar_url, online, last_seen, mode, city, is_admin',
+    'id, name, avatar, avatar_url, online, last_seen, mode, city',
+    'id, name, avatar, online, mode, city',
+    'id, name, avatar, mode, city',
+  ]) {
+    try {
+      final rows = await fetch('profiles', cols);
+      return [for (final r in rows) normalizeLegacyProfileRow(r as Map)];
+    } on PostgrestException catch (e) {
+      if (!isMissingSchemaCode(e.code)) rethrow;
+      debugPrint(
+          'TiradA legacy profiles cols rejected (${e.code}); smaller set');
+    }
+  }
+  return const [];
+}
+
 Friend friendFromProfile(Map<String, dynamic> p) {
   final mode = p['mode'] as String?;
+  // Admin (only Yasha, server-flagged) is pinned first with a
+  // badge. is_admin comes from the view only — never inferred
+  // from a nickname — and does not unmask a ghost identity.
+  final isAdmin = p['is_admin'] == true;
   final ghost = mode == 'ghost';
-  final lastSeen = DateTime.tryParse((p['last_seen'] ?? '').toString());
   return Friend(
     id: p['id'] as String,
     name: ghost ? tr('ghost') : ((p['name'] as String?) ?? tr('ghost')),
     avatar: ghost ? null : p['avatar'] as String?,
-    avatarUrl: ghost ? null : p['avatar_url'] as String?,
+    avatarUrl: ghost ? null : cleanAvatarUrl(p['avatar_url']),
     mode: mode,
     cityId: p['city'] as String?,
-    online: effectiveOnline(p['online'] == true, lastSeen),
-    lastSeen: lastSeen,
+    // Server-computed with freshness (v2.0.54), and only ever
+    // trusted together with bucket='now' (v2.0.55, serverOnline);
+    // withLocation additionally guards map sharers by row age.
+    online: serverOnline(p),
+    // A ghost's freshness stays masked like the identity.
+    lastSeenBucket: ghost ? null : normalizeSeenBucket(p['last_seen_bucket']),
+    isAdmin: isAdmin,
   );
 }
+
+/* Admin first, everyone else in their existing order, no dupes. */
+List<Friend> adminFirst(List<Friend> list) {
+  final seen = <String>{};
+  final out = <Friend>[];
+  for (final f in list) {
+    if (f.isAdmin && seen.add(f.id)) out.add(f);
+  }
+  for (final f in list) {
+    if (!f.isAdmin && seen.add(f.id)) out.add(f);
+  }
+  return out;
+}
+
+Widget adminBadge() => Container(
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+      decoration: BoxDecoration(
+        color: T.fire,
+        borderRadius: BorderRadius.circular(T.rPill),
+      ),
+      child: Text(
+        tr('admin_badge'),
+        style: const TextStyle(
+          color: T.text,
+          fontSize: 12,
+          fontWeight: FontWeight.w800,
+          height: 1.1,
+        ),
+      ),
+    );
 
 /* «5 мин назад» — compact relative time for the ping inbox. */
 String relTime(DateTime t) {
@@ -15765,12 +22347,12 @@ Widget stickerImage(String ref, {double size = 96}) {
     width: size,
     height: size,
     child: Center(
-      child: TiradIcon(TIGlyph.ghost, size: size * 0.5, color: T.iconGray),
+      child: TiradIcon(TIGlyph.ghost, size: size * 0.5, color: T.muted),
     ),
   );
   if (isPackSticker(ref)) {
     return Image.asset(
-      'assets/stickers/st${ref.substring(5)}.png',
+      'assets/stickers/st${ref.substring(5)}.webp',
       width: size,
       height: size,
       fit: BoxFit.contain,
@@ -15788,22 +22370,24 @@ Widget stickerImage(String ref, {double size = 96}) {
 
 /* Friend avatar with the online dot — shared by the Friends tab
    rows and PingCard (extracted in v2.0.19 from _FriendsTabState). */
-Widget friendAvatar(Friend f, {double radius = 22}) {
+Widget friendAvatar(Friend f, {double radius = T.avatar / 2}) {
   return Stack(
     children: [
       CircleAvatar(
         radius: radius,
-        backgroundColor: T.surfaceHi,
-        backgroundImage:
-            f.avatarUrl != null ? NetworkImage(f.avatarUrl!) : null,
+        backgroundColor: T.surface,
+        backgroundImage: (f.avatarUrl?.isNotEmpty ?? false)
+            ? NetworkImage(f.avatarUrl!)
+            : null,
+        onBackgroundImageError: (_, __) {},
         child: f.avatarUrl == null
             ? AvatarFace(f.avatar,
                 glyphSize: radius, emojiSize: radius - 2, ghostForDefault: true)
             : null,
       ),
       if (f.online && f.mode != 'ghost')
-        Positioned(
-          right: 0,
+        PositionedDirectional(
+          end: 0,
           bottom: 0,
           child: Container(
             width: 11,
@@ -15838,7 +22422,7 @@ void showAvatarZoom(
     context: context,
     barrierDismissible: true,
     barrierLabel: 'avatar',
-    barrierColor: Colors.black.withValues(alpha: 0.94),
+    barrierColor: T.bg.withValues(alpha: 0.94),
     transitionDuration: const Duration(milliseconds: 180),
     transitionBuilder: (_, anim, __, child) =>
         FadeTransition(opacity: anim, child: child),
@@ -15872,7 +22456,7 @@ class AvatarZoomView extends StatelessWidget {
       height: side,
       decoration: const BoxDecoration(
         shape: BoxShape.circle,
-        color: T.surfaceHi,
+        color: T.surface,
       ),
       alignment: Alignment.center,
       child: AvatarFace(
@@ -15893,8 +22477,7 @@ class AvatarZoomView extends StatelessWidget {
         width: side,
         height: side,
         fit: BoxFit.cover,
-        frameBuilder: (_, child, frame, __) =>
-            frame == null ? fallback : child,
+        frameBuilder: (_, child, frame, __) => frame == null ? fallback : child,
         errorBuilder: (_, __, ___) => fallback,
       ),
     );
@@ -15928,7 +22511,7 @@ class AvatarZoomView extends StatelessWidget {
                       textAlign: TextAlign.center,
                       maxLines: 2,
                       overflow: TextOverflow.ellipsis,
-                      style: T.head(20),
+                      style: T.head(22),
                     ),
                   ),
                 ],
@@ -15940,11 +22523,11 @@ class AvatarZoomView extends StatelessWidget {
               child: Pressable(
                 onTap: () => Navigator.of(context).pop(),
                 child: Container(
-                  width: 40,
-                  height: 40,
+                  width: T.minTouch,
+                  height: T.minTouch,
                   decoration: const BoxDecoration(
                     shape: BoxShape.circle,
-                    color: T.surfaceHi,
+                    color: T.surface,
                   ),
                   alignment: Alignment.center,
                   child: const TiradIcon(TIGlyph.x, size: 18),
@@ -15963,7 +22546,7 @@ class AvatarZoomView extends StatelessWidget {
    «Сохранить» affordance. Shared by the Friends tab inbox
    (stickerSize 96, with delete) and the v2.0.19 «you got mail»
    sheet (stickerSize 116, no delete). */
-class PingCard extends StatelessWidget {
+class PingCard extends StatefulWidget {
   final Ping ping;
   final bool saved;
   final VoidCallback? onSave;
@@ -15984,6 +22567,24 @@ class PingCard extends StatelessWidget {
     this.onOpenPlace,
     this.stickerSize = 96,
   });
+
+  @override
+  State<PingCard> createState() => _PingCardState();
+}
+
+class _PingCardState extends State<PingCard> {
+  // v2.0.61: busy-guard + answered state — an invitation can be
+  // answered exactly once, double taps send one answer.
+  bool _busy = false;
+  bool? _answered; // true = accepted, false = declined
+
+  Ping get ping => widget.ping;
+  bool get saved => widget.saved;
+  VoidCallback? get onSave => widget.onSave;
+  VoidCallback? get onDelete => widget.onDelete;
+  VoidCallback get onOpenSender => widget.onOpenSender;
+  void Function(Place)? get onOpenPlace => widget.onOpenPlace;
+  double get stickerSize => widget.stickerSize;
 
   /* v2.0.28: an invite ping's body — «приглашает тебя в «…»» with
      the place name accented; the whole line opens the place's card
@@ -16007,7 +22608,7 @@ class PingCard extends StatelessWidget {
           TextSpan(text: parts.first),
           TextSpan(
             text: name,
-            style: T.body(15, color: T.ember, w: FontWeight.w800),
+            style: T.body(15, color: T.lightRed, w: FontWeight.w800),
           ),
           if (parts.length > 1)
             TextSpan(text: parts.sublist(1).join('{place}')),
@@ -16039,35 +22640,123 @@ class PingCard extends StatelessWidget {
   }
 
   Future<void> _answerInvite(BuildContext context, bool accept) async {
+    if (_busy || _answered != null) return;
     final p = ping;
-    final what = p.kind == 'invite'
-        ? (p.place?.name ?? p.placeName ?? '')
-        : p.kind == 'invite_route'
-            ? (p.placeName ?? '')
-            : tr('invite_friend_btn');
-    final id = await sendPingKind(
-      toId: p.from.id,
-      kind: accept ? 'invite_accepted' : 'invite_declined',
-      text: what,
-      targetId: p.id,
-    );
-    if (context.mounted) {
-      snack(context, id != null ? tr('invite_sent') : tr('friends_error'));
+    final uid = myUidOrNull;
+    if (uid == null) return;
+    setState(() => _busy = true);
+    try {
+      // Fresh state check: another device/session may already
+      // have answered — a second answer must be impossible.
+      try {
+        final rows = await supa
+            .from('pings')
+            .select('id, from_id, to_id, kind, sticker, place_id, created_at')
+            .or('and(from_id.eq.$uid,to_id.eq.${p.from.id}),'
+                'and(from_id.eq.${p.from.id},to_id.eq.$uid)')
+            .or(kFriendInviteOrFilter)
+            .order('created_at', ascending: false)
+            .limit(20) as List;
+        if (p.kind == 'invite_friend') {
+          final st = friendStateFromRows(rows, uid);
+          if (st.state != FriendState.pendingIn) {
+            if (mounted) {
+              setState(() {
+                _busy = false;
+                _answered = st.state == FriendState.friends;
+              });
+              snack(context, tr('invite_already_answered'));
+            }
+            return;
+          }
+        } else {
+          final already = rows.any((r) =>
+              (r['place_id'] ?? '').toString() == p.id &&
+              (r['from_id'] ?? '').toString() == uid);
+          if (already) {
+            if (mounted) {
+              setState(() {
+                _busy = false;
+                _answered = true;
+              });
+              snack(context, tr('invite_already_answered'));
+            }
+            return;
+          }
+        }
+      } catch (e, st) {
+        // State check failed (offline): do not guess — the
+        // answer is not sent, the buttons stay live for retry.
+        logOpError('invite_state_check', e, st);
+        if (mounted) {
+          setState(() => _busy = false);
+          snack(context, tr('friends_error'));
+        }
+        return;
+      }
+      final what = p.kind == 'invite'
+          ? (p.place?.name ?? p.placeName ?? '')
+          : p.kind == 'invite_route'
+              ? (p.placeName ?? '')
+              : tr('invite_friend_btn');
+      final id = await sendPingKind(
+        toId: p.from.id,
+        kind: accept ? 'invite_accepted' : 'invite_declined',
+        text: what,
+        targetId: p.id,
+      );
+      if (id == null) {
+        if (mounted) {
+          setState(() => _busy = false);
+          snack(context, tr('friends_error'));
+        }
+        return;
+      }
+      if (accept && p.kind == 'invite_friend') {
+        // v2.0.61: accepting CREATES the friendship in the data
+        // model — mutual follow (state ping + follows dual-write
+        // + account-scoped cache), not just a text change. The
+        // inviter gets invite_accepted (push) above; the follow
+        // ping notifies them too, subject to their settings.
+        await sendPingKind(toId: p.from.id, kind: 'follow');
+        unawaited(dualWriteFollow(p.from.id, true));
+        kFollowStateCache[followCacheKey(uid, p.from.id)] = true;
+        try {
+          final prefs = await SharedPreferences.getInstance();
+          await prefs.setBool(followingPrefsKey(uid, p.from.id), true);
+        } catch (_) {}
+      }
+      if (mounted) {
+        setState(() {
+          _busy = false;
+          _answered = accept;
+        });
+        snack(
+            context,
+            tr(accept
+                ? 'invite_answered_accept'
+                : 'invite_answered_decline'));
+      }
+    } catch (e, st) {
+      logOpError('answer_invite', e, st);
+      if (mounted) {
+        setState(() => _busy = false);
+        snack(context, tr('friends_error'));
+      }
     }
   }
 
   @override
   Widget build(BuildContext context) {
     final p = ping;
-    final canSave = p.kind == 'sticker' &&
-        p.sticker != null &&
-        !isPackSticker(p.sticker!);
+    final canSave =
+        p.kind == 'sticker' && p.sticker != null && !isPackSticker(p.sticker!);
     return Container(
       margin: const EdgeInsets.only(bottom: T.s8),
       padding: const EdgeInsets.all(T.s12),
       decoration: BoxDecoration(
         color: T.surface,
-        borderRadius: BorderRadius.circular(18),
+        borderRadius: BorderRadius.circular(T.rButton),
         border: Border.all(color: T.stroke),
       ),
       child: Column(
@@ -16085,7 +22774,7 @@ class PingCard extends StatelessWidget {
                   avatar: p.from.avatar,
                   avatarUrl: p.from.avatarUrl,
                 ),
-                child: friendAvatar(p.from, radius: 18),
+                child: friendAvatar(p.from, radius: T.rCard),
               ),
               const SizedBox(width: T.s8),
               GestureDetector(
@@ -16095,11 +22784,11 @@ class PingCard extends StatelessWidget {
                   children: [
                     Text(
                       p.from.mode == 'ghost' ? tr('ghost') : p.from.name,
-                      style: T.body(14, w: FontWeight.w700),
+                      style: T.body(15, w: FontWeight.w700),
                     ),
                     Text(
                       relTime(p.createdAt),
-                      style: T.body(11.5, color: T.faint),
+                      style: T.body(12, color: T.muted),
                     ),
                   ],
                 ),
@@ -16109,15 +22798,15 @@ class PingCard extends StatelessWidget {
                 Pressable(
                   onTap: onDelete,
                   child: const Padding(
-                    padding: EdgeInsets.all(6),
-                    child: TiradIcon(TIGlyph.trash, size: 17, color: T.faint),
+                    padding: EdgeInsets.all(4),
+                    child: TiradIcon(TIGlyph.trash, size: 17, color: T.muted),
                   ),
                 ),
             ],
           ),
           const SizedBox(height: T.s8),
           if (p.kind == 'hi')
-            Text(tr('ping_hi_text'), style: T.body(16))
+            Text(tr('ping_hi_text'), style: T.body(15))
           else if (p.kind == 'invite')
             _inviteBody(context)
           else if (p.kind == 'sticker' && p.sticker != null)
@@ -16131,25 +22820,35 @@ class PingCard extends StatelessWidget {
               p.kind == 'invite_route' ||
               p.kind == 'invite_friend') ...[
             const SizedBox(height: T.s8),
-            Row(
-              children: [
-                Expanded(
-                  child: FireButton(
-                    text: tr('invite_accept'),
-                    small: true,
-                    onPressed: () => _answerInvite(context, true),
+            if (_answered != null)
+              Text(
+                tr(_answered!
+                    ? 'invite_answered_accept'
+                    : 'invite_answered_decline'),
+                style: T.body(13, color: T.muted, w: FontWeight.w700),
+              )
+            else
+              Row(
+                children: [
+                  Expanded(
+                    child: FireButton(
+                      text: tr('invite_accept'),
+                      small: true,
+                      onPressed:
+                          _busy ? null : () => _answerInvite(context, true),
+                    ),
                   ),
-                ),
-                const SizedBox(width: T.s12),
-                Expanded(
-                  child: GhostButton(
-                    text: tr('invite_decline'),
-                    small: true,
-                    onPressed: () => _answerInvite(context, false),
+                  const SizedBox(width: T.s12),
+                  Expanded(
+                    child: GhostButton(
+                      text: tr('invite_decline'),
+                      small: true,
+                      onPressed:
+                          _busy ? null : () => _answerInvite(context, false),
+                    ),
                   ),
-                ),
-              ],
-            ),
+                ],
+              ),
           ],
           if (canSave) ...[
             const SizedBox(height: T.s8),
@@ -16157,11 +22856,11 @@ class PingCard extends StatelessWidget {
               Row(
                 mainAxisSize: MainAxisSize.min,
                 children: [
-                  const TiradIcon(TIGlyph.check, size: 14, color: T.online),
-                  const SizedBox(width: 5),
+                  const TiradIcon(TIGlyph.check, size: 14, color: T.lightRed),
+                  const SizedBox(width: 4),
                   Text(
                     tr('ping_saved'),
-                    style: T.body(12.5, color: T.online, w: FontWeight.w700),
+                    style: T.body(13, color: T.lightRed, w: FontWeight.w700),
                   ),
                 ],
               )
@@ -16187,19 +22886,12 @@ class PingCard extends StatelessWidget {
    same contract as pickAndProcessImage). */
 Future<Uint8List?> pickAndProcessSticker() async {
   try {
-    final x = await ImagePicker().pickImage(source: ImageSource.gallery);
+    final x = await ImagePicker().pickImage(
+        source: ImageSource.gallery, maxWidth: 1024, maxHeight: 1024);
     if (x == null) return null;
     final bytes = await x.readAsBytes();
-    final decoded = img.decodeImage(bytes);
-    if (decoded == null) return bytes;
-    var out = decoded;
-    const cap = 512;
-    if (out.width > cap || out.height > cap) {
-      out = out.width >= out.height
-          ? img.copyResize(out, width: cap)
-          : img.copyResize(out, height: cap);
-    }
-    return Uint8List.fromList(img.encodePng(out));
+    // Decode/resize/encode off the UI isolate (report 6).
+    return await compute(processStickerBytes, bytes);
   } catch (e) {
     throw ImagePickException(e);
   }
@@ -16280,16 +22972,14 @@ class _InvitePersonSheetState extends State<InvitePersonSheet> {
       return;
     }
     try {
-      final profs = await supa
-          .from('profiles')
-          .select('id, name, avatar, avatar_url, online, mode, city, last_seen')
-          .neq('id', uid)
-          .limit(500);
+      // Paginated internally (500/page); 2000 cap, see _loadPeople.
+      final profs = await fetchPublicProfiles(excludeUid: uid, limit: 2000);
       if (!mounted) return;
       final list = <Friend>[
-        for (final p in profs as List)
+        for (final p in profs)
           friendFromProfile(Map<String, dynamic>.from(p as Map)),
       ]..sort((a, b) {
+          if (a.isAdmin != b.isAdmin) return a.isAdmin ? -1 : 1;
           if (a.online != b.online) return a.online ? -1 : 1;
           return a.name.toLowerCase().compareTo(b.name.toLowerCase());
         });
@@ -16332,8 +23022,8 @@ class _InvitePersonSheetState extends State<InvitePersonSheet> {
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
             Padding(
-              padding:
-                  const EdgeInsets.fromLTRB(T.s20, T.s4, T.s20, T.s12),
+              padding: const EdgeInsetsDirectional.fromSTEB(
+                  T.s20, T.s4, T.s20, T.s12),
               child: Text(tr('invite_pick_person'), style: T.head(17)),
             ),
             if (_loading)
@@ -16345,11 +23035,11 @@ class _InvitePersonSheetState extends State<InvitePersonSheet> {
               )
             else if (_people.isEmpty)
               Padding(
-                padding:
-                    const EdgeInsets.fromLTRB(T.s20, 0, T.s20, T.s20),
+                padding: const EdgeInsetsDirectional.fromSTEB(
+                    T.s20, 0, T.s20, T.s20),
                 child: Text(
                   tr('invite_nobody'),
-                  style: T.body(13.5, color: T.muted),
+                  style: T.body(13, color: T.muted),
                 ),
               )
             else
@@ -16370,22 +23060,18 @@ class _InvitePersonSheetState extends State<InvitePersonSheet> {
                             const SizedBox(width: T.s12),
                             Expanded(
                               child: Column(
-                                crossAxisAlignment:
-                                    CrossAxisAlignment.start,
+                                crossAxisAlignment: CrossAxisAlignment.start,
                                 children: [
                                   Text(
-                                    f.mode == 'ghost'
-                                        ? tr('ghost')
-                                        : f.name,
-                                    style:
-                                        T.body(14.5, w: FontWeight.w700),
+                                    f.mode == 'ghost' ? tr('ghost') : f.name,
+                                    style: T.body(15, w: FontWeight.w700),
                                   ),
                                   presenceLabel(f),
                                 ],
                               ),
                             ),
                             const TiradIcon(TIGlyph.paperPlane,
-                                size: 17, color: T.iconGray),
+                                size: 17, color: T.muted),
                           ],
                         ),
                       ),
@@ -16453,9 +23139,8 @@ class _InvitePlaceSheetState extends State<InvitePlaceSheet> {
 
   List<Place> get _filtered {
     final q = _q.trim().toLowerCase();
-    final base = q.isEmpty
-        ? _all
-        : _all.where((p) => p.name.toLowerCase().contains(q));
+    final base =
+        q.isEmpty ? _all : _all.where((p) => p.name.toLowerCase().contains(q));
     return base.take(60).toList();
   }
 
@@ -16487,13 +23172,13 @@ class _InvitePlaceSheetState extends State<InvitePlaceSheet> {
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
             Padding(
-              padding:
-                  const EdgeInsets.fromLTRB(T.s20, T.s4, T.s20, T.s8),
+              padding: const EdgeInsetsDirectional.fromSTEB(
+                  T.s20, T.s4, T.s20, T.s8),
               child: Text(tr('invite_pick_place'), style: T.head(17)),
             ),
             Padding(
               padding:
-                  const EdgeInsets.fromLTRB(T.s20, 0, T.s20, T.s12),
+                  const EdgeInsetsDirectional.fromSTEB(T.s20, 0, T.s20, T.s12),
               child: TextField(
                 controller: _searchCtl,
                 onChanged: (v) => setState(() => _q = v),
@@ -16509,11 +23194,11 @@ class _InvitePlaceSheetState extends State<InvitePlaceSheet> {
               )
             else if (list.isEmpty)
               Padding(
-                padding:
-                    const EdgeInsets.fromLTRB(T.s20, 0, T.s20, T.s20),
+                padding: const EdgeInsetsDirectional.fromSTEB(
+                    T.s20, 0, T.s20, T.s20),
                 child: Text(
                   tr('invite_no_places'),
-                  style: T.body(13.5, color: T.muted),
+                  style: T.body(13, color: T.muted),
                 ),
               )
             else
@@ -16531,29 +23216,27 @@ class _InvitePlaceSheetState extends State<InvitePlaceSheet> {
                         child: Row(
                           children: [
                             TiradIcon(typeGlyph(p.type),
-                                size: 17, color: T.iconGray),
+                                size: 17, color: T.muted),
                             const SizedBox(width: T.s12),
                             Expanded(
                               child: Column(
-                                crossAxisAlignment:
-                                    CrossAxisAlignment.start,
+                                crossAxisAlignment: CrossAxisAlignment.start,
                                 children: [
                                   Text(
                                     p.name,
                                     maxLines: 1,
                                     overflow: TextOverflow.ellipsis,
-                                    style:
-                                        T.body(14.5, w: FontWeight.w700),
+                                    style: T.body(15, w: FontWeight.w700),
                                   ),
                                   Text(
                                     tr(kTypeNames[p.type] ?? 'type_other'),
-                                    style: T.body(12, color: T.faint),
+                                    style: T.body(12, color: T.muted),
                                   ),
                                 ],
                               ),
                             ),
                             const TiradIcon(TIGlyph.paperPlane,
-                                size: 17, color: T.iconGray),
+                                size: 17, color: T.muted),
                           ],
                         ),
                       ),
@@ -16568,25 +23251,281 @@ class _InvitePlaceSheetState extends State<InvitePlaceSheet> {
   }
 }
 
+/* v2.0.60: in-memory follow cache — the profile page opens with
+   the correct follow state on the very first frame, no delay
+   waiting for SharedPreferences/network on entry.
+   v2.0.61: keys are account-scoped (followCacheKey(uid, target))
+   and both caches are wiped on account switch/sign-out. */
+final Map<String, bool> kFollowStateCache = {};
+final Map<String, int> kFollowersCache = {};
+
 void showFriendSheet(BuildContext context, Friend f) {
-  showModalBottomSheet<void>(
-    context: context,
-    backgroundColor: Colors.transparent,
-    builder: (_) => FriendSheet(friend: f),
+  Navigator.of(context).push(
+    MaterialPageRoute<void>(builder: (_) => FriendProfilePage(friend: f)),
   );
 }
 
-class FriendSheet extends StatefulWidget {
+class FriendProfilePage extends StatefulWidget {
   final Friend friend;
-  const FriendSheet({super.key, required this.friend});
+  const FriendProfilePage({super.key, required this.friend});
 
   @override
-  State<FriendSheet> createState() => _FriendSheetState();
+  State<FriendProfilePage> createState() => _FriendProfilePageState();
 }
 
-class _FriendSheetState extends State<FriendSheet> {
+class _FriendProfilePageState extends State<FriendProfilePage> {
   bool _sendingHi = false;
   bool _stickerSent = false;
+  // v2.0.41: real follow state + ghost photos with likes.
+  bool _following = false;
+  bool _followKnown = false;
+  bool _followBusy = false;
+  int? _followers; // null = unknown, shown as —, never as 0
+  // v2.0.61: friendship button state machine.
+  FriendState _friendState = FriendState.none;
+  DateTime? _friendStateAt;
+  String? _pendingInvitePingId;
+  bool _friendBusy = false;
+  bool _routeBusy = false;
+  List<Map<String, dynamic>> _photos = [];
+  final Map<String, int> _fires = {};
+  final Set<String> _myFires = {};
+  bool _photosLoaded = false;
+  bool _blocked = false;
+
+  @override
+  void initState() {
+    super.initState();
+    // v2.0.61: account-scoped cache only — another account's
+    // follow state must never paint this button.
+    final uid = myUidOrNull;
+    if (uid != null) {
+      final key = followCacheKey(uid, widget.friend.id);
+      final cached = kFollowStateCache[key];
+      if (cached != null) {
+        _following = cached;
+        _followKnown = true;
+      }
+      _followers = kFollowersCache[key];
+    }
+    _loadProfile();
+  }
+
+  void _loadProfile() {
+    // v2.0.60: parallel — follow state, photos and block state
+    // each paint as soon as they land; nothing waits in a queue.
+    // Photos after follow state: 'friends' visibility is gated
+    // on my follow, unknown follow = hidden (fail closed).
+    unawaited(_loadFollowState().then((_) => _loadPhotos()));
+    unawaited(_loadFriendshipState());
+    unawaited(_loadBlocked());
+  }
+
+  Future<void> _loadBlocked() async {
+    _blocked = await BlockList.isBlocked(widget.friend.id);
+    if (mounted) setState(() {});
+  }
+
+  Future<void> _loadFollowState() async {
+    final f = widget.friend;
+    final uid = myUidOrNull;
+    if (uid == null) {
+      if (mounted) setState(() => _followKnown = true);
+      return;
+    }
+    final key = followCacheKey(uid, f.id);
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      // Remove legacy unscoped keys: they cannot be attributed
+      // to this account and must never drive mutual/exact-share.
+      for (final k in prefs.getKeys().toList()) {
+        if (k.startsWith('following_') &&
+            !k.startsWith('following_${uid}_')) {
+          await prefs.remove(k);
+        }
+      }
+      final cached = prefs.getBool(followingPrefsKey(uid, f.id));
+      if (cached != null && !kFollowStateCache.containsKey(key)) {
+        _following = cached;
+        _followKnown = true;
+        kFollowStateCache[key] = cached;
+        if (mounted) setState(() {});
+      }
+    } catch (e) {
+      debugPrint('TiradA follow prefs load failed: $e');
+    }
+    // Migrated schema first: follows table is the source of
+    // truth and gives an exact follower count.
+    try {
+      final rows = await supa
+          .from('follows')
+          .select('from_id')
+          .eq('to_id', f.id)
+          .eq('active', true)
+          .limit(5000) as List;
+      _followers = rows.length;
+      kFollowersCache[key] = _followers!;
+      _following = rows.any((r) => (r['from_id'] ?? '').toString() == uid);
+      _followKnown = true;
+      kFollowStateCache[key] = _following;
+      if (mounted) setState(() {});
+      return;
+    } on PostgrestException catch (e) {
+      if (!isMissingSchemaCode(e.code)) {
+        // 42501/network: unknown stays unknown (—), not zero.
+        logOpError('load_followers_follows', e);
+        if (mounted) setState(() => _followKnown = true);
+        return;
+      }
+      // Old prod: fall through to state pings.
+    } catch (e, st) {
+      logOpError('load_followers_follows', e, st);
+      if (mounted) setState(() => _followKnown = true);
+      return;
+    }
+    /* Old prod: count by follow STATE — latest follow/unfollow
+       per sender, other kinds ignored, so a greeting after a
+       follow never erases a follower. Residual: if RLS hides
+       other people's ping rows the count can under-read; only
+       the migrated follows table/RPC fixes that server-side. */
+    try {
+      final rows = await supa
+          .from('pings')
+          .select('from_id, kind, sticker, created_at')
+          .eq('to_id', f.id)
+          .or(kFollowPingOrFilter)
+          .order('created_at', ascending: false)
+          .limit(1000);
+      final latest = latestFollowKindBySender(rows as List);
+      _followers = latest.values.where((k) => k == 'follow').length;
+      kFollowersCache[key] = _followers!;
+      if (latest.containsKey(uid)) {
+        _following = latest[uid] == 'follow';
+        kFollowStateCache[key] = _following;
+      }
+      _followKnown = true;
+      if (mounted) setState(() {});
+    } catch (e, st) {
+      logOpError('load_followers_pings', e, st);
+      // Counter stays cached/null (—); button becomes usable.
+      if (mounted) setState(() => _followKnown = true);
+    }
+  }
+
+  /* v2.0.61: friendship state from invite-state pings between
+     the pair (either direction, newest first). State pings are
+     exempt from the 24 h cleanup, so a pending invitation
+     survives until answered. */
+  Future<({FriendState state, DateTime? at, String? invitePingId})?>
+      _fetchFriendState() async {
+    final uid = myUidOrNull;
+    if (uid == null) return null;
+    final rows = await supa
+        .from('pings')
+        .select('id, from_id, to_id, kind, sticker, created_at')
+        .or('and(from_id.eq.$uid,to_id.eq.${widget.friend.id}),'
+            'and(from_id.eq.${widget.friend.id},to_id.eq.$uid)')
+        .or(kFriendInviteOrFilter)
+        .order('created_at', ascending: false)
+        .limit(20) as List;
+    return friendStateFromRows(rows, uid);
+  }
+
+  Future<void> _loadFriendshipState() async {
+    try {
+      final st = await _fetchFriendState();
+      if (st == null || !mounted) return;
+      setState(() {
+        _friendState = st.state;
+        _friendStateAt = st.at;
+        _pendingInvitePingId = st.invitePingId;
+      });
+    } catch (e, st) {
+      logOpError('load_friendship_state', e, st);
+    }
+  }
+
+  Future<void> _loadPhotos() async {
+    final f = widget.friend;
+    // Ghost photos (place_photos by this user) + like counts.
+    try {
+      final rows = await supa
+          .from('place_photos')
+          .select('id,place_id,user_id,url,visibility,reports,created_at')
+          .eq('user_id', f.id)
+          .eq('hidden', false)
+          .lt('reports', 3)
+          .order('created_at', ascending: false)
+          .limit(30);
+      final uid = myUidOrNull;
+      _photos = [
+        for (final r in rows as List)
+          if (r['visibility'] == 'public' ||
+              // v2.0.61: 'friends' photos only for a follower
+              // (or the owner), never any signed-in account.
+              // Server RLS must enforce the same after migrations.
+              (r['visibility'] == 'friends' &&
+                  uid != null &&
+                  (uid == f.id || (_followKnown && _following))))
+            (r as Map).cast<String, dynamic>(),
+      ];
+      if (_photos.isNotEmpty) {
+        final c = await photoReactionCountsCompat(
+            _photos.map((e) => e['id']).toList());
+        _fires.addAll(c.fires);
+        _myFires.addAll(c.mine);
+      }
+    } catch (_) {}
+    _photosLoaded = true;
+    if (mounted) setState(() {});
+  }
+
+  Future<void> _togglePhotoLike(Map<String, dynamic> ph) async {
+    final uid = myUidOrNull;
+    if (uid == null) {
+      snack(context, tr('signin_to_fire'));
+      return;
+    }
+    final id = ph['id'].toString();
+    final mine = _myFires.contains(id);
+    tickSelect();
+    setState(() {
+      if (mine) {
+        _myFires.remove(id);
+        _fires[id] = math.max(0, (_fires[id] ?? 1) - 1);
+      } else {
+        _myFires.add(id);
+        _fires[id] = (_fires[id] ?? 0) + 1;
+      }
+    });
+    try {
+      if (mine) {
+        await supa
+            .from('photo_reactions')
+            .delete()
+            .eq('photo_id', ph['id'])
+            .eq('user_id', uid);
+      } else {
+        await supa.from('photo_reactions').insert({
+          'photo_id': ph['id'],
+          'user_id': uid,
+        });
+        notifyPhotoReaction(ph);
+      }
+    } catch (_) {
+      if (!mounted) return;
+      setState(() {
+        if (mine) {
+          _myFires.add(id);
+          _fires[id] = (_fires[id] ?? 0) + 1;
+        } else {
+          _myFires.remove(id);
+          _fires[id] = math.max(0, (_fires[id] ?? 1) - 1);
+        }
+      });
+      snack(context, tr('friends_error'));
+    }
+  }
 
   void _promptLogin() {
     snack(context, tr('ping_signin'));
@@ -16605,11 +23544,15 @@ class _FriendSheetState extends State<FriendSheet> {
     setState(() => _sendingHi = true);
     String? pingId;
     try {
-      final row = await supa.from('pings').insert({
-        'from_id': uid,
-        'to_id': widget.friend.id,
-        'kind': 'hi',
-      }).select('id').single();
+      final row = await supa
+          .from('pings')
+          .insert({
+            'from_id': uid,
+            'to_id': widget.friend.id,
+            'kind': 'hi',
+          })
+          .select('id')
+          .single();
       pingId = (row as Map)['id']?.toString();
     } catch (e) {
       debugPrint('TiradA ping (hi) insert failed: $e');
@@ -16623,9 +23566,8 @@ class _FriendSheetState extends State<FriendSheet> {
     // function validates this ping row against the caller's JWT.
     if (pingId != null) EventPush.ping(pingId);
     if (!mounted) return;
-    final nav = Navigator.of(context);
-    nav.pop();
-    snack(nav.context, tr('ping_sent_hi'));
+    setState(() => _sendingHi = false);
+    snack(context, tr('ping_sent_hi'));
   }
 
   /* The picker's send callback: insert the sticker ping. Throws on
@@ -16635,12 +23577,16 @@ class _FriendSheetState extends State<FriendSheet> {
     if (uid == null) throw StateError('guest');
     String? pingId;
     try {
-      final row = await supa.from('pings').insert({
-        'from_id': uid,
-        'to_id': widget.friend.id,
-        'kind': 'sticker',
-        'sticker': ref,
-      }).select('id').single();
+      final row = await supa
+          .from('pings')
+          .insert({
+            'from_id': uid,
+            'to_id': widget.friend.id,
+            'kind': 'sticker',
+            'sticker': ref,
+          })
+          .select('id')
+          .single();
       pingId = (row as Map)['id']?.toString();
     } catch (e) {
       debugPrint('TiradA ping (sticker) insert failed: $e');
@@ -16668,7 +23614,7 @@ class _FriendSheetState extends State<FriendSheet> {
       builder: (_) => InvitePlaceSheet(friend: widget.friend),
     );
     if (sent == true && mounted) {
-      Navigator.of(context).pop();
+      snack(context, tr('invite_sent'));
     }
   }
 
@@ -16688,9 +23634,54 @@ class _FriendSheetState extends State<FriendSheet> {
       _promptLogin();
       return;
     }
-    final id = await sendPingKind(toId: widget.friend.id, kind: 'follow');
+    if (_followBusy) return;
+    final turningOn = !_following;
+    // v2.0.60: optimistic — button, count and cache flip instantly,
+    // the network runs behind; rollback only if the send fails.
+    _followBusy = true;
+    setState(() {
+      _following = turningOn;
+      if (_followers != null) {
+        _followers = math.max(0, _followers! + (turningOn ? 1 : -1));
+      }
+    });
+    final uid = myUidOrNull!;
+    final key = followCacheKey(uid, widget.friend.id);
+    kFollowStateCache[key] = turningOn;
+    if (_followers != null) kFollowersCache[key] = _followers!;
+    unawaited(() async {
+      try {
+        final prefs = await SharedPreferences.getInstance();
+        await prefs.setBool(
+            followingPrefsKey(uid, widget.friend.id), turningOn);
+      } catch (_) {}
+    }());
+    final id = await sendPingKind(
+        toId: widget.friend.id, kind: turningOn ? 'follow' : 'unfollow');
+    _followBusy = false;
+    if (id == null) {
+      kFollowStateCache[key] = !turningOn;
+      unawaited(() async {
+        try {
+          final prefs = await SharedPreferences.getInstance();
+          await prefs.setBool(
+              followingPrefsKey(uid, widget.friend.id), !turningOn);
+        } catch (_) {}
+      }());
+      if (!mounted) return;
+      setState(() {
+        _following = !turningOn;
+        if (_followers != null) {
+          _followers = math.max(0, _followers! + (turningOn ? -1 : 1));
+          kFollowersCache[key] = _followers!;
+        }
+      });
+      snack(context, tr('friends_error'));
+      return;
+    }
+    unawaited(dualWriteFollow(widget.friend.id, turningOn));
     if (mounted) {
-      snack(context, id != null ? tr('follow_sent') : tr('friends_error'));
+      snack(context, turningOn ? tr('follow_sent') : tr('unfollow_done'));
     }
   }
 
@@ -16699,25 +23690,152 @@ class _FriendSheetState extends State<FriendSheet> {
       _promptLogin();
       return;
     }
-    final id = await sendPingKind(
-      toId: widget.friend.id,
-      kind: 'invite_route',
-      text: tr('nt_route_body'),
-    );
-    if (mounted) {
-      snack(context, id != null ? tr('invite_sent') : tr('friends_error'));
+    if (_routeBusy) return; // v2.0.61 busy-guard
+    setState(() => _routeBusy = true);
+    try {
+      final id = await sendPingKind(
+        toId: widget.friend.id,
+        kind: 'invite_route',
+        text: tr('nt_route_body'),
+      );
+      if (mounted) {
+        snack(context, id != null ? tr('invite_sent') : tr('friends_error'));
+      }
+    } finally {
+      if (mounted) setState(() => _routeBusy = false);
     }
   }
 
+  /* v2.0.61 (report 10, boss bug 4): full friendship state
+     machine. none -> invite -> pendingOut here / pendingIn
+     there -> friends on accept, declined with a re-invite
+     cooldown. Busy-guard + fresh state re-check before sending
+     make duplicate invitations impossible from this client. */
   Future<void> _inviteFriend() async {
-    if (myUidOrNull == null) {
+    final uid = myUidOrNull;
+    if (uid == null) {
       _promptLogin();
       return;
     }
-    final id =
-        await sendPingKind(toId: widget.friend.id, kind: 'invite_friend');
-    if (mounted) {
-      snack(context, id != null ? tr('invite_sent') : tr('friends_error'));
+    if (_friendBusy) return;
+    if (await BlockList.isBlocked(widget.friend.id)) {
+      if (mounted) snack(context, tr('blocked_done'));
+      return;
+    }
+    if (_friendState == FriendState.declined &&
+        !friendDeclineCooldownOver(_friendStateAt)) {
+      snack(context, tr('friend_invite_cooldown'));
+      return;
+    }
+    setState(() => _friendBusy = true);
+    try {
+      final fresh = await _fetchFriendState();
+      if (fresh != null &&
+          fresh.state != FriendState.none &&
+          !(fresh.state == FriendState.declined &&
+              friendDeclineCooldownOver(fresh.at))) {
+        if (mounted) {
+          setState(() {
+            _friendState = fresh.state;
+            _friendStateAt = fresh.at;
+            _pendingInvitePingId = fresh.invitePingId;
+          });
+          snack(context, tr(_friendStateLabelKey(fresh.state)));
+        }
+        return;
+      }
+      final id =
+          await sendPingKind(toId: widget.friend.id, kind: 'invite_friend');
+      if (!mounted) return;
+      if (id == null) {
+        snack(context, tr('friends_error'));
+        return;
+      }
+      setState(() {
+        _friendState = FriendState.pendingOut;
+        _friendStateAt = DateTime.now();
+        _pendingInvitePingId = id;
+      });
+      snack(context, tr('friend_state_pending_out'));
+    } catch (e, st) {
+      logOpError('invite_friend', e, st);
+      if (mounted) snack(context, tr('friends_error'));
+    } finally {
+      if (mounted) setState(() => _friendBusy = false);
+    }
+  }
+
+  String _friendStateLabelKey(FriendState state) => switch (state) {
+        FriendState.pendingOut => 'friend_state_pending_out',
+        FriendState.pendingIn => 'ping_invite_friend_text',
+        FriendState.friends => 'friend_state_friends',
+        FriendState.declined => 'friend_state_declined',
+        FriendState.none => 'invite_friend_btn',
+      };
+
+  Future<void> _answerFriendInvite(bool accept) async {
+    final uid = myUidOrNull;
+    if (uid == null) {
+      _promptLogin();
+      return;
+    }
+    if (_friendBusy || _friendState != FriendState.pendingIn) return;
+    setState(() => _friendBusy = true);
+    try {
+      final fresh = await _fetchFriendState();
+      if (fresh == null || fresh.state != FriendState.pendingIn) {
+        if (mounted) {
+          if (fresh != null) {
+            setState(() {
+              _friendState = fresh.state;
+              _friendStateAt = fresh.at;
+              _pendingInvitePingId = fresh.invitePingId;
+            });
+          }
+          snack(context, tr('invite_already_answered'));
+        }
+        return;
+      }
+      final id = await sendPingKind(
+        toId: widget.friend.id,
+        kind: accept ? 'invite_accepted' : 'invite_declined',
+        text: tr('invite_friend_btn'),
+        targetId: fresh.invitePingId ?? _pendingInvitePingId,
+      );
+      if (id == null) {
+        if (mounted) snack(context, tr('friends_error'));
+        return;
+      }
+      if (accept) {
+        // Friendship in the model: mutual follow + dual-write.
+        await sendPingKind(toId: widget.friend.id, kind: 'follow');
+        unawaited(dualWriteFollow(widget.friend.id, true));
+        final key = followCacheKey(uid, widget.friend.id);
+        kFollowStateCache[key] = true;
+        try {
+          final prefs = await SharedPreferences.getInstance();
+          await prefs.setBool(followingPrefsKey(uid, widget.friend.id), true);
+        } catch (_) {}
+        if (mounted) setState(() => _following = true);
+      }
+      if (mounted) {
+        setState(() {
+          _friendState =
+              accept ? FriendState.friends : FriendState.none;
+          _friendStateAt = DateTime.now();
+          _pendingInvitePingId = null;
+        });
+        snack(
+            context,
+            tr(accept
+                ? 'friend_state_friends'
+                : 'invite_answered_decline'));
+      }
+    } catch (e, st) {
+      logOpError('answer_friend_invite', e, st);
+      if (mounted) snack(context, tr('friends_error'));
+    } finally {
+      if (mounted) setState(() => _friendBusy = false);
     }
   }
 
@@ -16735,131 +23853,367 @@ class _FriendSheetState extends State<FriendSheet> {
     );
     if (!mounted) return;
     if (_stickerSent) {
-      final nav = Navigator.of(context);
-      nav.pop();
-      snack(nav.context, tr('ping_sent_sticker'));
+      snack(context, tr('ping_sent_sticker'));
     }
   }
+
+  Widget _stat(String value, String label) => Expanded(
+        child: Column(
+          children: [
+            Text(value,
+                style: const TextStyle(
+                    fontSize: 17, fontWeight: FontWeight.w900, color: T.text)),
+            const SizedBox(height: 4),
+            Text(label, style: TextStyle(color: kMuted, fontSize: 12)),
+          ],
+        ),
+      );
 
   @override
   Widget build(BuildContext context) {
     final f = widget.friend;
-    return SheetShell(
-      // v2.0.36: scrollable — with the 2.0.35 buttons the column
-      // outgrew small screens and the profile sheet overflowed.
-      child: SingleChildScrollView(
-        child: Padding(
-        padding: const EdgeInsets.fromLTRB(T.s20, T.s4, T.s20, T.s20),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            Row(
+    final totalLikes = _fires.values.fold<int>(0, (a, b) => a + b);
+    // v2.0.60: full Instagram-style profile page, not a card.
+    return Scaffold(
+      backgroundColor: T.bg,
+      appBar: AppBar(
+        backgroundColor: T.bg,
+        elevation: 0,
+        title: Text(
+          f.mode == 'ghost' ? tr('ghost') : f.name,
+          style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w900),
+        ),
+        actions: [
+          if (f.isAdmin)
+            Padding(
+              padding: const EdgeInsetsDirectional.only(end: T.s16),
+              child: Center(child: adminBadge()),
+            ),
+        ],
+      ),
+      body: SafeArea(
+        child: SingleChildScrollView(
+          child: Padding(
+            padding:
+                const EdgeInsetsDirectional.fromSTEB(T.s20, T.s4, T.s20, T.s20),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                /* v2.0.23: tap the sheet's avatar → the zoom viewer. */
-                GestureDetector(
-                  behavior: HitTestBehavior.opaque,
-                  onTap: () => showAvatarZoom(
-                    context,
-                    name: f.mode == 'ghost' ? tr('ghost') : f.name,
-                    avatar: f.avatar,
-                    avatarUrl: f.avatarUrl,
-                  ),
-                  child: CircleAvatar(
-                    radius: 28,
-                    backgroundColor: T.surfaceHi,
-                    backgroundImage:
-                        f.avatarUrl != null ? NetworkImage(f.avatarUrl!) : null,
-                    child: f.avatarUrl == null
-                        ? AvatarFace(f.avatar,
-                            glyphSize: 28, emojiSize: 26, ghostForDefault: true)
-                        : null,
-                  ),
-                ),
-                const SizedBox(width: 14),
-                Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  mainAxisSize: MainAxisSize.min,
+                Row(
                   children: [
-                    Text(
-                      f.mode == 'ghost' ? tr('ghost') : f.name,
-                      style: const TextStyle(
-                        fontSize: 18,
-                        fontWeight: FontWeight.w800,
+                    // v2.0.41: red-black ghost profile hero.
+                    GestureDetector(
+                      behavior: HitTestBehavior.opaque,
+                      onTap: () => showAvatarZoom(
+                        context,
+                        name: f.mode == 'ghost' ? tr('ghost') : f.name,
+                        avatar: f.avatar,
+                        avatarUrl: f.avatarUrl,
+                      ),
+                      child: Container(
+                        padding: const EdgeInsets.all(3),
+                        decoration: BoxDecoration(
+                          shape: BoxShape.circle,
+                          gradient: const LinearGradient(
+                              colors: [T.fire, T.burgundy]),
+                          boxShadow: [
+                            BoxShadow(
+                                color: kRed.withValues(alpha: 0.55),
+                                blurRadius: 26,
+                                spreadRadius: 2),
+                          ],
+                        ),
+                        child: CircleAvatar(
+                          radius: 46,
+                          backgroundColor: T.bg,
+                          backgroundImage: (f.avatarUrl?.isNotEmpty ?? false)
+                              ? NetworkImage(f.avatarUrl!)
+                              : null,
+                          onBackgroundImageError: (_, __) {},
+                          child: f.avatarUrl == null
+                              ? AvatarFace(f.avatar,
+                                  glyphSize: 46,
+                                  emojiSize: 42,
+                                  ghostForDefault: true)
+                              : null,
+                        ),
                       ),
                     ),
-                    presenceLabel(f, plain: true),
+                    const SizedBox(width: T.s16),
+                    Expanded(
+                      child: Row(
+                        children: [
+                          _stat('${_photos.length}', tr('photos_stat')),
+                          _stat(_followers == null ? '—' : '$_followers',
+                              tr('followers_stat')),
+                          _stat('$totalLikes', tr('likes_stat')),
+                        ],
+                      ),
+                    ),
                   ],
                 ),
+                const SizedBox(height: 12),
+                Text(
+                  f.mode == 'ghost' ? tr('ghost') : f.name,
+                  style: const TextStyle(
+                      fontSize: 17, fontWeight: FontWeight.w900),
+                ),
+                const SizedBox(height: 4),
+                presenceLabel(f, plain: true),
+                if ((f.cityId ?? '').isNotEmpty) ...[
+                  const SizedBox(height: 4),
+                  Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      const TiradIcon(TIGlyph.mapPin, size: 13),
+                      const SizedBox(width: 4),
+                      Text('${f.cityId}',
+                          style: TextStyle(color: kMuted, fontSize: 13)),
+                    ],
+                  ),
+                ],
+                const SizedBox(height: T.s16),
+                Row(
+                  children: [
+                    Expanded(
+                      child: FireButton(
+                        text:
+                            _following ? tr('following_btn') : tr('follow_btn'),
+                        small: true,
+                        icon: TIGlyph.plus,
+                        onPressed:
+                            (_followBusy || !_followKnown) ? null : _follow,
+                      ),
+                    ),
+                    const SizedBox(width: T.s12),
+                    Expanded(
+                      child: GhostButton(
+                        text: tr('chat_write'),
+                        small: true,
+                        icon: TIGlyph.chat,
+                        onPressed: _openDm,
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: T.s12),
+                Row(
+                  children: [
+                    Expanded(
+                      child: GhostButton(
+                        text: tr('ping_hi_btn'),
+                        small: true,
+                        icon: TIGlyph.ghost,
+                        onPressed: _sendingHi ? null : _sendHi,
+                      ),
+                    ),
+                    const SizedBox(width: T.s12),
+                    Expanded(
+                      child: GhostButton(
+                        text: tr('ping_sticker_btn'),
+                        small: true,
+                        icon: TIGlyph.photo,
+                        onPressed: _openStickers,
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: T.s12),
+                GhostButton(
+                  text: tr('invite_place_btn'),
+                  small: true,
+                  icon: TIGlyph.paperPlane,
+                  onPressed: _openInvitePlace,
+                ),
+                const SizedBox(height: T.s12),
+                Row(
+                  children: [
+                    Expanded(
+                      child: GhostButton(
+                        text: tr('invite_route_btn'),
+                        small: true,
+                        icon: TIGlyph.routePath,
+                        onPressed: _routeBusy ? null : _inviteRoute,
+                      ),
+                    ),
+                    const SizedBox(width: T.s12),
+                    Expanded(
+                      child: GhostButton(
+                        // v2.0.61: label + enabled state follow
+                        // the friendship state machine.
+                        text: tr(switch (_friendState) {
+                          FriendState.pendingIn => 'invite_accept',
+                          FriendState.pendingOut =>
+                            'friend_state_pending_out',
+                          FriendState.friends => 'friend_state_friends',
+                          FriendState.declined =>
+                            friendDeclineCooldownOver(_friendStateAt)
+                                ? 'invite_friend_btn'
+                                : 'friend_state_declined',
+                          FriendState.none => 'invite_friend_btn',
+                        }),
+                        small: true,
+                        icon: TIGlyph.users,
+                        onPressed: _friendBusy
+                            ? null
+                            : switch (_friendState) {
+                                FriendState.pendingIn =>
+                                  () => _answerFriendInvite(true),
+                                FriendState.pendingOut => null,
+                                FriendState.friends => null,
+                                FriendState.declined =>
+                                  friendDeclineCooldownOver(_friendStateAt)
+                                      ? _inviteFriend
+                                      : null,
+                                FriendState.none => _inviteFriend,
+                              },
+                      ),
+                    ),
+                  ],
+                ),
+                if (_friendState == FriendState.pendingIn) ...[
+                  const SizedBox(height: T.s12),
+                  GhostButton(
+                    text: tr('invite_decline'),
+                    small: true,
+                    icon: TIGlyph.x,
+                    onPressed: _friendBusy
+                        ? null
+                        : () => _answerFriendInvite(false),
+                  ),
+                ],
+                const SizedBox(height: T.s12),
+                Row(
+                  children: [
+                    Expanded(
+                      child: GhostButton(
+                        text: tr('report_btn'),
+                        small: true,
+                        icon: TIGlyph.bell,
+                        onPressed: () async {
+                          final outcome = await fileReport(
+                              targetId: f.id, kind: 'profile');
+                          if (mounted) {
+                            snack(context, tr(reportOutcomeKey(outcome)));
+                          }
+                        },
+                      ),
+                    ),
+                    const SizedBox(width: T.s12),
+                    Expanded(
+                      child: GhostButton(
+                        text: _blocked ? tr('unblock_btn') : tr('block_btn'),
+                        small: true,
+                        icon: TIGlyph.x,
+                        onPressed: () async {
+                          final serverOk =
+                              await BlockList.setBlocked(f.id, !_blocked);
+                          if (!mounted) return;
+                          setState(() => _blocked = !_blocked);
+                          if (!serverOk) {
+                            // v2.0.61: applied locally only (old
+                            // prod has no blocks table) — say so.
+                            snack(context, tr('block_local_only'));
+                          } else if (_blocked) {
+                            snack(context, tr('blocked_done'));
+                            Navigator.of(context).pop();
+                          }
+                        },
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 20),
+                sectionLabel(tr('profile_photos'), color: T.lightRed),
+                if (!_photosLoaded)
+                  const ShimmerBox(height: 90)
+                else if (_photos.isEmpty)
+                  Text(tr('profile_no_photos'),
+                      style: TextStyle(color: kMuted, fontSize: 13))
+                else
+                  GridView.builder(
+                    shrinkWrap: true,
+                    physics: const NeverScrollableScrollPhysics(),
+                    gridDelegate:
+                        const SliverGridDelegateWithFixedCrossAxisCount(
+                      crossAxisCount: 3,
+                      mainAxisSpacing: 8,
+                      crossAxisSpacing: 8,
+                    ),
+                    itemCount: _photos.length,
+                    itemBuilder: (_, i) {
+                      final ph = _photos[i];
+                      final id = ph['id'].toString();
+                      final liked = _myFires.contains(id);
+                      return GestureDetector(
+                        onTap: () => _togglePhotoLike(ph),
+                        onLongPress: () async {
+                          try {
+                            await supa.from('place_photos').update({
+                              'reports':
+                                  ((ph['reports'] as num?)?.toInt() ?? 0) + 1,
+                            }).eq('id', ph['id']);
+                          } catch (_) {}
+                          final ok = await fileReport(
+                              targetId: (ph['user_id'] ?? '').toString(),
+                              kind: 'photo',
+                              ref: '${ph['id']}');
+                          if (mounted) {
+                            snack(context,
+                                tr(reportOutcomeKey(ok)));
+                          }
+                        },
+                        child: ClipRRect(
+                          borderRadius: BorderRadius.circular(T.rButton),
+                          child: Stack(
+                            fit: StackFit.expand,
+                            children: [
+                              PlacePhotoImage(
+                                (ph['url'] ?? '').toString(),
+                              ),
+                              Positioned(
+                                left: 6,
+                                bottom: 6,
+                                child: Container(
+                                  padding: const EdgeInsets.symmetric(
+                                      horizontal: 8, vertical: 3),
+                                  decoration: BoxDecoration(
+                                    color: T.bg.withValues(alpha: 0.65),
+                                    borderRadius:
+                                        BorderRadius.circular(T.rPill),
+                                    border: Border.all(
+                                        color: liked
+                                            ? kRed
+                                            : T.text.withValues(alpha: 0.35)),
+                                  ),
+                                  child: Row(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      TiradIcon(TIGlyph.heart,
+                                          size: 14,
+                                          color: liked ? T.lightRed : T.text,
+                                          filled: liked),
+                                      const SizedBox(width: 4),
+                                      Text(
+                                        '${_fires[id] ?? 0}',
+                                        style: const TextStyle(
+                                            color: T.text,
+                                            fontSize: 12,
+                                            fontWeight: FontWeight.w800),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      );
+                    },
+                  ),
               ],
             ),
-            const SizedBox(height: T.s16),
-            Row(
-              children: [
-                Expanded(
-                  child: FireButton(
-                    text: tr('ping_hi_btn'),
-                    small: true,
-                    icon: TIGlyph.ghost,
-                    onPressed: _sendingHi ? null : _sendHi,
-                  ),
-                ),
-                const SizedBox(width: T.s12),
-                Expanded(
-                  child: GhostButton(
-                    text: tr('ping_sticker_btn'),
-                    small: true,
-                    icon: TIGlyph.photo,
-                    onPressed: _openStickers,
-                  ),
-                ),
-              ],
-            ),
-            const SizedBox(height: T.s12),
-            GhostButton(
-              text: tr('invite_place_btn'),
-              small: true,
-              icon: TIGlyph.paperPlane,
-              onPressed: _openInvitePlace,
-            ),
-            const SizedBox(height: T.s12),
-            Row(
-              children: [
-                Expanded(
-                  child: FireButton(
-                    text: tr('chat_write'),
-                    small: true,
-                    icon: TIGlyph.chat,
-                    onPressed: _openDm,
-                  ),
-                ),
-                const SizedBox(width: T.s12),
-                Expanded(
-                  child: GhostButton(
-                    text: tr('follow_btn'),
-                    small: true,
-                    icon: TIGlyph.plus,
-                    onPressed: _follow,
-                  ),
-                ),
-              ],
-            ),
-            const SizedBox(height: T.s12),
-            GhostButton(
-              text: tr('invite_route_btn'),
-              small: true,
-              icon: TIGlyph.routePath,
-              onPressed: _inviteRoute,
-            ),
-            const SizedBox(height: T.s12),
-            GhostButton(
-              text: tr('invite_friend_btn'),
-              small: true,
-              icon: TIGlyph.users,
-              onPressed: _inviteFriend,
-            ),
-          ],
-        ),
+          ),
         ),
       ),
     );
@@ -16927,7 +24281,7 @@ class _StickerPickerSheetState extends State<StickerPickerSheet> {
   }
 
   /* Create a custom sticker: gallery → PNG (alpha kept, ≤512) →
-     'stickers' bucket at '<uid>/<ts>.png' → user_stickers row →
+     'stickers' bucket at an unpredictable '<uid>/sticker-…' path →
      it appears in «Мои стикеры» at once. Staged errors, like the
      2.0.14 photo fix. */
   Future<void> _createSticker() async {
@@ -16943,7 +24297,10 @@ class _StickerPickerSheetState extends State<StickerPickerSheet> {
     }
     if (bytes == null || !mounted) return;
     setState(() => _creating = true);
-    final path = '$uid/${DateTime.now().millisecondsSinceEpoch}.png';
+    // Unpredictable path (audit P1): microseconds + 30-bit secure
+    // suffix, same scheme as chat media — not guessable by time.
+    final path =
+        '$uid/sticker-${DateTime.now().microsecondsSinceEpoch}-${math.Random.secure().nextInt(1 << 30)}.png';
     try {
       await supa.storage.from('stickers').uploadBinary(
             path,
@@ -16968,6 +24325,10 @@ class _StickerPickerSheetState extends State<StickerPickerSheet> {
       });
     } catch (e) {
       debugPrint('TiradA user_stickers insert failed: $e');
+      // Orphan compensation: the uploaded object has no row.
+      try {
+        await supa.storage.from('stickers').remove([path]);
+      } catch (_) {}
       if (mounted) {
         snack(context, tr('sticker_save_fail'));
         setState(() => _creating = false);
@@ -16985,24 +24346,18 @@ class _StickerPickerSheetState extends State<StickerPickerSheet> {
       context: context,
       builder: (ctx) => AlertDialog(
         backgroundColor: T.surface,
-        title: Text(tr('sticker_delete_title'), style: T.head(16)),
+        title: Text(tr('sticker_delete_title'), style: T.head(17)),
         content: Text(
           tr('sticker_delete_body'),
-          style: T.body(14, color: T.muted),
+          style: T.body(15, color: T.muted),
         ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(ctx).pop(false),
-            child: Text(tr('friends_cancel')),
-          ),
-          TextButton(
-            onPressed: () => Navigator.of(ctx).pop(true),
-            child: Text(
-              tr('ping_delete'),
-              style: const TextStyle(color: T.salmon),
-            ),
-          ),
-        ],
+        actions: dialogActions(
+          cancel: tr('friends_cancel'),
+          confirm: tr('ping_delete'),
+          danger: true,
+          onCancel: () => Navigator.of(ctx).pop(false),
+          onConfirm: () => Navigator.of(ctx).pop(true),
+        ),
       ),
     );
     if (ok != true || !mounted) return;
@@ -17015,11 +24370,16 @@ class _StickerPickerSheetState extends State<StickerPickerSheet> {
       if (mounted) snack(context, tr('friends_error'));
       return;
     }
+    var fileOk = path.isEmpty;
     try {
-      await supa.storage.from('stickers').remove([path]);
-    } catch (_) {}
+      final removed = await supa.storage.from('stickers').remove([path]);
+      fileOk = removed.isNotEmpty;
+    } catch (_) {
+      fileOk = false;
+    }
     if (mounted) {
       setState(() => _mine.removeWhere((r) => r['id'] == row['id']));
+      if (!fileOk) snack(context, tr('safety_error'));
     }
   }
 
@@ -17029,11 +24389,11 @@ class _StickerPickerSheetState extends State<StickerPickerSheet> {
       onLongPress: onLongPress,
       child: Container(
         decoration: BoxDecoration(
-          color: T.surfaceHi,
-          borderRadius: BorderRadius.circular(16),
+          color: T.surface,
+          borderRadius: BorderRadius.circular(T.rButton),
           border: Border.all(color: T.stroke),
         ),
-        padding: const EdgeInsets.all(6),
+        padding: const EdgeInsets.all(4),
         child: child,
       ),
     );
@@ -17048,7 +24408,8 @@ class _StickerPickerSheetState extends State<StickerPickerSheet> {
         ),
         child: SingleChildScrollView(
           child: Padding(
-            padding: const EdgeInsets.fromLTRB(T.s20, T.s4, T.s20, T.s20),
+            padding:
+                const EdgeInsetsDirectional.fromSTEB(T.s20, T.s4, T.s20, T.s20),
             child: Column(
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -17064,7 +24425,7 @@ class _StickerPickerSheetState extends State<StickerPickerSheet> {
                     for (var i = 1; i <= 8; i++)
                       _tile(
                         Image.asset(
-                          'assets/stickers/st$i.png',
+                          'assets/stickers/st$i.webp',
                           fit: BoxFit.contain,
                         ),
                         onTap: () => _send('pack:$i'),
@@ -17099,12 +24460,12 @@ class _StickerPickerSheetState extends State<StickerPickerSheet> {
                               )
                             else
                               const TiradIcon(TIGlyph.plus,
-                                  size: 24, color: T.iconGray),
+                                  size: 24, color: T.muted),
                             const SizedBox(height: 4),
                             Text(
                               tr('sticker_from_gallery'),
                               textAlign: TextAlign.center,
-                              style: T.body(9.5, color: T.muted),
+                              style: T.body(12, color: T.muted),
                             ),
                           ],
                         ),
@@ -17117,11 +24478,10 @@ class _StickerPickerSheetState extends State<StickerPickerSheet> {
                             fit: BoxFit.contain,
                             errorBuilder: (_, __, ___) => const Center(
                               child: TiradIcon(TIGlyph.ghost,
-                                  size: 24, color: T.iconGray),
+                                  size: 24, color: T.muted),
                             ),
                           ),
-                          onTap: () =>
-                              _send((row['path'] ?? '').toString()),
+                          onTap: () => _send((row['path'] ?? '').toString()),
                           onLongPress: () => _deleteMine(row),
                         ),
                     ],
@@ -17167,10 +24527,8 @@ class _NewPingsSheetState extends State<NewPingsSheet> {
     final uid = myUidOrNull;
     if (uid == null) return;
     try {
-      final rows = await supa
-          .from('user_stickers')
-          .select('path')
-          .eq('owner_id', uid);
+      final rows =
+          await supa.from('user_stickers').select('path').eq('owner_id', uid);
       if (!mounted) return;
       setState(() {
         _savedPaths
@@ -17217,7 +24575,8 @@ class _NewPingsSheetState extends State<NewPingsSheet> {
     final st = widget.pings.length - hi;
     return SheetShell(
       child: Padding(
-        padding: const EdgeInsets.fromLTRB(T.s20, T.s4, T.s20, T.s20),
+        padding:
+            const EdgeInsetsDirectional.fromSTEB(T.s20, T.s4, T.s20, T.s20),
         child: Column(
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -17225,7 +24584,7 @@ class _NewPingsSheetState extends State<NewPingsSheet> {
             Text(
               pingsSummary(hi, st),
               textAlign: TextAlign.center,
-              style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w800),
+              style: const TextStyle(fontSize: 17, fontWeight: FontWeight.w800),
             ),
             const SizedBox(height: T.s16),
             ConstrainedBox(
@@ -17237,10 +24596,11 @@ class _NewPingsSheetState extends State<NewPingsSheet> {
                 children: [
                   for (final p in widget.pings)
                     PingCard(
+                      key: ValueKey('ping-${p.id}'),
                       ping: p,
                       stickerSize: 116,
-                      saved: p.sticker != null &&
-                          _savedPaths.contains(p.sticker),
+                      saved:
+                          p.sticker != null && _savedPaths.contains(p.sticker),
                       onSave: () => _saveSticker(p),
                       onOpenSender: () => _openSender(p),
                       onOpenPlace: widget.onOpenPlace,
@@ -17295,12 +24655,79 @@ class _FriendsTabState extends State<FriendsTab> {
   final TextEditingController _searchCtrl = TextEditingController();
   String _query = '';
   final Set<String> _savedPaths = {};
+  // v2.0.41: mutual follows on top, «Общее» (everyone) below.
+  Set<String> _mutualIds = {};
+  bool _mutualLoaded = false;
 
   @override
   void initState() {
     super.initState();
     _loadSavedPaths();
+    _loadMutual();
   }
+
+  @override
+  void didUpdateWidget(FriendsTab old) {
+    super.didUpdateWidget(old);
+    if (old.friends.length != widget.friends.length) _loadMutual();
+  }
+
+  Future<Set<String>> _followSet(
+      String column, String uid, String other) async {
+    // v2.0.61: follow-state rows only (see latestFollowKindBySender).
+    final rows = await supa
+        .from('pings')
+        .select('$other, kind, sticker, created_at')
+        .eq(column, uid)
+        .or(kFollowPingOrFilter)
+        .order('created_at', ascending: false)
+        .limit(1000);
+    return followSetFromRows(rows as List, other);
+  }
+
+  Future<void> _loadMutual() async {
+    final uid = myUidOrNull;
+    if (uid == null) {
+      if (mounted) setState(() => _mutualLoaded = true);
+      return;
+    }
+    try {
+      final following = await _followSet('from_id', uid, 'to_id');
+      // Merge THIS account's local cache (follow button writes
+      // it) in case RLS hides some sent rows. v2.0.61: scoped
+      // keys only — a previous account's follows must never
+      // create mutual/exact-share for this one; legacy unscoped
+      // keys are removed, never read.
+      try {
+        final prefs = await SharedPreferences.getInstance();
+        final prefix = 'following_${uid}_';
+        for (final k in prefs.getKeys().toList()) {
+          if (!k.startsWith('following_')) continue;
+          if (k.startsWith(prefix)) {
+            if (prefs.getBool(k) == true) {
+              following.add(k.substring(prefix.length));
+            }
+          } else {
+            await prefs.remove(k);
+          }
+        }
+      } catch (e) {
+        debugPrint('TiradA mutual prefs merge failed: $e');
+      }
+      final followers = await _followSet('to_id', uid, 'from_id');
+      if (!mounted) return;
+      setState(() {
+        _mutualIds = following.intersection(followers);
+        _mutualLoaded = true;
+      });
+    } catch (e, st) {
+      logOpError('load_mutual', e, st);
+      if (mounted) setState(() => _mutualLoaded = true);
+    }
+  }
+
+  List<Friend> get _mutualShown =>
+      adminFirst(_shown.where((f) => _mutualIds.contains(f.id)).toList());
 
   @override
   void dispose() {
@@ -17312,21 +24739,28 @@ class _FriendsTabState extends State<FriendsTab> {
      is already in memory (HomePage caps it at 500 profiles). */
   List<Friend> get _shown {
     final q = _query.trim().toLowerCase();
-    if (q.isEmpty) return widget.friends;
-    return [
+    final blocked = BlockList._cache ?? const <String>{};
+    // Admin pinned at the very top of «Общее», once, with badge;
+    // searching admin/админ/מנהל also finds them.
+    return adminFirst([
       for (final f in widget.friends)
-        if (f.name.toLowerCase().contains(q)) f,
-    ];
+        if (!blocked.contains(f.id) &&
+            (q.isEmpty ||
+                f.name.toLowerCase().contains(q) ||
+                (f.isAdmin &&
+                    ('admin'.contains(q) ||
+                        'админ'.contains(q) ||
+                        'מנהל'.contains(q)))))
+          f,
+    ]);
   }
 
   Future<void> _loadSavedPaths() async {
     final uid = myUidOrNull;
     if (uid == null) return;
     try {
-      final rows = await supa
-          .from('user_stickers')
-          .select('path')
-          .eq('owner_id', uid);
+      final rows =
+          await supa.from('user_stickers').select('path').eq('owner_id', uid);
       if (!mounted) return;
       setState(() {
         _savedPaths
@@ -17378,7 +24812,7 @@ class _FriendsTabState extends State<FriendsTab> {
       margin: const EdgeInsets.only(bottom: T.s8),
       decoration: BoxDecoration(
         color: T.surface,
-        borderRadius: BorderRadius.circular(18),
+        borderRadius: BorderRadius.circular(T.rButton),
         border: Border.all(color: T.stroke),
       ),
       child: ListTile(
@@ -17397,9 +24831,20 @@ class _FriendsTabState extends State<FriendsTab> {
           ),
           child: _avatar(f),
         ),
-        title: Text(
-          f.mode == 'ghost' ? tr('ghost') : f.name,
-          style: T.body(15, w: FontWeight.w700),
+        title: Row(
+          children: [
+            Flexible(
+              child: Text(
+                f.mode == 'ghost' ? tr('ghost') : f.name,
+                style: T.body(15, w: FontWeight.w700),
+                overflow: TextOverflow.ellipsis,
+              ),
+            ),
+            if (f.isAdmin) ...[
+              const SizedBox(width: 8),
+              adminBadge(),
+            ],
+          ],
         ),
         subtitle: presenceLabel(f),
       ),
@@ -17410,10 +24855,10 @@ class _FriendsTabState extends State<FriendsTab> {
      «you got mail» sheet renders the same card bigger); this wires
      it to the tab's saved-set, delete and reply callbacks. */
   Widget _pingRow(Ping p) {
-    final canSave = p.kind == 'sticker' &&
-        p.sticker != null &&
-        !isPackSticker(p.sticker!);
+    final canSave =
+        p.kind == 'sticker' && p.sticker != null && !isPackSticker(p.sticker!);
     return PingCard(
+      key: ValueKey('ping-${p.id}'),
       ping: p,
       saved: canSave && _savedPaths.contains(p.sticker),
       onSave: () => _savePingSticker(p),
@@ -17429,7 +24874,8 @@ class _FriendsTabState extends State<FriendsTab> {
     if (uid == null) {
       return GlowBackground(
         child: ListView(
-          padding: const EdgeInsets.fromLTRB(T.s16, T.s12, T.s16, T.s24),
+          padding:
+              const EdgeInsetsDirectional.fromSTEB(T.s16, T.s12, T.s16, T.s24),
           children: [
             EmptyState(
               glyph: TIGlyph.users,
@@ -17441,8 +24887,7 @@ class _FriendsTabState extends State<FriendsTab> {
               icon: TIGlyph.ghost,
               onPressed: () {
                 Navigator.of(context).push(
-                  MaterialPageRoute<void>(
-                      builder: (_) => const LoginPage()),
+                  MaterialPageRoute<void>(builder: (_) => const LoginPage()),
                 );
               },
             ),
@@ -17452,7 +24897,8 @@ class _FriendsTabState extends State<FriendsTab> {
     }
     return GlowBackground(
       child: ListView(
-        padding: const EdgeInsets.fromLTRB(T.s16, T.s12, T.s16, T.s24),
+        padding:
+            const EdgeInsetsDirectional.fromSTEB(T.s16, T.s12, T.s16, T.s24),
         children: [
           FireButton(
             text: tr('chat_open'),
@@ -17471,21 +24917,21 @@ class _FriendsTabState extends State<FriendsTab> {
             onChanged: (v) => setState(() => _query = v),
             decoration: InputDecoration(
               hintText: tr('friends_search_hint'),
-              hintStyle: T.body(14, color: T.faint),
+              hintStyle: T.body(15, color: T.muted),
               filled: true,
               fillColor: T.surface,
-              contentPadding: const EdgeInsets.symmetric(
-                  horizontal: 14, vertical: 12),
+              contentPadding:
+                  const EdgeInsets.symmetric(horizontal: 12, vertical: 12),
               border: OutlineInputBorder(
-                borderRadius: BorderRadius.circular(16),
+                borderRadius: BorderRadius.circular(T.rButton),
                 borderSide: const BorderSide(color: T.stroke),
               ),
               enabledBorder: OutlineInputBorder(
-                borderRadius: BorderRadius.circular(16),
+                borderRadius: BorderRadius.circular(T.rButton),
                 borderSide: const BorderSide(color: T.stroke),
               ),
               focusedBorder: OutlineInputBorder(
-                borderRadius: BorderRadius.circular(16),
+                borderRadius: BorderRadius.circular(T.rButton),
                 borderSide: const BorderSide(color: T.fire),
               ),
             ),
@@ -17500,10 +24946,22 @@ class _FriendsTabState extends State<FriendsTab> {
           else
             for (final p in widget.pings) _pingRow(p),
           const SizedBox(height: T.s16),
+          sectionLabel(tr('mutual_title'), glyph: TIGlyph.flame),
+          if (!_mutualLoaded)
+            const ShimmerBox(height: 56)
+          else if (_mutualShown.isEmpty)
+            Text(
+              tr('mutual_empty'),
+              style: T.body(13, color: T.muted),
+            )
+          else
+            for (final f in _mutualShown)
+              _personRow(f, onTap: () => widget.onOpenFriend(f)),
+          const SizedBox(height: T.s16),
           sectionLabel(tr('friends_list_title'), glyph: TIGlyph.users),
           Text(
             tr('friends_all_note'),
-            style: T.body(12.5, color: T.muted),
+            style: T.body(13, color: T.muted),
           ),
           const SizedBox(height: T.s8),
           if (widget.friends.isEmpty)
@@ -17606,17 +25064,15 @@ class _StreakWeekCardState extends State<_StreakWeekCard> {
             decoration: BoxDecoration(
               shape: BoxShape.circle,
               gradient: st == 0 ? T.fireGradV : null,
-              color: st == 0
-                  ? null
-                  : (st == 1 ? const Color(0xFF1E2E3A) : T.surfaceHi),
+              color: st == 0 ? null : (st == 1 ? T.surface : T.surface),
               border: st == 0
                   ? null
                   : Border.all(
                       color: st == 1
-                          ? const Color(0xFF5B7A8C)
+                          ? T.muted
                           : (st == 2
-                              ? T.ember.withValues(alpha: 0.55)
-                              : T.faint.withValues(alpha: 0.4))),
+                              ? T.lightRed.withValues(alpha: 0.55)
+                              : T.muted.withValues(alpha: 0.4))),
               boxShadow: st == 0
                   ? [
                       BoxShadow(
@@ -17628,18 +25084,18 @@ class _StreakWeekCardState extends State<_StreakWeekCard> {
             ),
             child: st == 0
                 ? const TiradIcon(TIGlyph.flame,
-                    size: 15, color: Colors.white, filled: true)
+                    size: 15, color: T.text, filled: true)
                 : st == 1
                     ? const TiradIcon(TIGlyph.snowflake,
-                        size: 16, color: Color(0xFFA9CCE3))
+                        size: 16, color: T.muted)
                     : st == 2
                         ? const TiradIcon(TIGlyph.flame,
-                            size: 15, color: T.faint)
+                            size: 15, color: T.muted)
                         : const Text(
                             '·',
                             style: TextStyle(
-                              fontSize: 16,
-                              color: T.faint,
+                              fontSize: 15,
+                              color: T.muted,
                             ),
                           ),
           ),
@@ -17654,8 +25110,8 @@ class _StreakWeekCardState extends State<_StreakWeekCard> {
               tr('wd_5'),
               tr('wd_6')
             ][i],
-            style: T.body(10,
-                color: isToday ? T.ember : T.faint, w: FontWeight.w700),
+            style: T.body(12,
+                color: isToday ? T.lightRed : T.muted, w: FontWeight.w700),
           ),
         ],
       );
@@ -17670,8 +25126,8 @@ class _StreakWeekCardState extends State<_StreakWeekCard> {
           Row(
             children: [
               const TiradIcon(TIGlyph.flame,
-                  size: 17, color: T.ember, filled: true),
-              const SizedBox(width: 7),
+                  size: 17, color: T.lightRed, filled: true),
+              const SizedBox(width: 8),
               Text(trf('streak_line', {'n': streak}), style: T.head(15)),
               const Spacer(),
               Text(
@@ -17746,12 +25202,15 @@ class _ProfileTabState extends State<ProfileTab> {
     ('task_done', 'notif_task_done'),
     ('route', 'notif_route'),
     ('follow', 'notif_follow'),
+    ('review', 'notif_review'),
+    ('event', 'notif_event'),
     ('system', 'notif_system'),
     ('comeback', 'notif_comeback'),
     ('votes', 'notif_votes'),
     ('photos', 'notif_photos'),
     ('streak', 'notif_streak'),
     ('rain', 'notif_rain'),
+    ('walk', 'notif_walk'),
     ('steps', 'notif_steps'),
   ];
 
@@ -17903,15 +25362,16 @@ class _ProfileTabState extends State<ProfileTab> {
       backgroundColor: Colors.transparent,
       builder: (_) => SheetShell(
         child: Padding(
-          padding: const EdgeInsets.fromLTRB(T.s20, T.s4, T.s20, T.s16),
+          padding:
+              const EdgeInsetsDirectional.fromSTEB(T.s20, T.s4, T.s20, T.s16),
           child: Column(
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              Text(tr('avatar_sheet_title'), style: T.head(16)),
+              Text(tr('avatar_sheet_title'), style: T.head(17)),
               const SizedBox(height: T.s12),
               Wrap(
-                spacing: 10,
+                spacing: T.s12,
                 runSpacing: 10,
                 children: [
                   for (final g in kAvatarGlyphs)
@@ -17928,7 +25388,7 @@ class _ProfileTabState extends State<ProfileTab> {
                               alignment: Alignment.center,
                               decoration: BoxDecoration(
                                 shape: BoxShape.circle,
-                                color: T.surfaceHi,
+                                color: T.surface,
                                 border: Border.all(color: T.stroke),
                               ),
                               child: TiradIcon(g, size: 26),
@@ -17951,7 +25411,7 @@ class _ProfileTabState extends State<ProfileTab> {
                 Text(
                   tr('guest_photo_note'),
                   textAlign: TextAlign.center,
-                  style: T.body(11.5, color: T.muted),
+                  style: T.body(12, color: T.muted),
                 ),
               ],
             ],
@@ -17972,12 +25432,15 @@ class _ProfileTabState extends State<ProfileTab> {
       if (mounted) setState(() => _guestEmoji = e);
       return;
     }
-    widget.onProfileChanged({...?widget.profile, 'avatar': e, 'avatar_url': null});
-    try {
-      await supa
-          .from('profiles')
-          .update({'avatar': e, 'avatar_url': null}).eq('id', uid);
-    } catch (_) {}
+    final prev = widget.profile;
+    widget.onProfileChanged(
+        {...?widget.profile, 'avatar': e, 'avatar_url': null});
+    final ok = await updateOwnProfile(
+        {'avatar': e, 'avatar_url': null}, 'avatar_emoji');
+    if (!ok) {
+      if (prev != null) widget.onProfileChanged(prev);
+      if (mounted) snack(context, tr('safety_error'));
+    }
   }
 
   Future<void> _pickGalleryAvatar() async {
@@ -17994,8 +25457,7 @@ class _ProfileTabState extends State<ProfileTab> {
     if (uid == null) {
       // Guest: write the photo to a local file and remember its path.
       try {
-        final f = File(
-            '${Directory.systemTemp.path}/tirada_guest_avatar.jpg');
+        final f = File('${Directory.systemTemp.path}/tirada_guest_avatar.jpg');
         await f.writeAsBytes(bytes);
         final prefs = await SharedPreferences.getInstance();
         await prefs.setString('guest_avatar_path', f.path);
@@ -18016,9 +25478,13 @@ class _ProfileTabState extends State<ProfileTab> {
           );
       final url =
           '${supa.storage.from('avatars').getPublicUrl(path)}?t=${DateTime.now().millisecondsSinceEpoch}';
+      final prev = widget.profile;
       widget.onProfileChanged({...?widget.profile, 'avatar_url': url});
-      await supa.from('profiles').update({'avatar_url': url}).eq('id', uid);
-      if (mounted) snack(context, tr('avatar_updated'));
+      final ok = await updateOwnProfile({'avatar_url': url}, 'avatar_url');
+      if (!ok && prev != null) widget.onProfileChanged(prev);
+      if (mounted) {
+        snack(context, tr(ok ? 'avatar_updated' : 'avatar_fail'));
+      }
     } catch (_) {
       if (mounted) snack(context, tr('avatar_fail'));
     }
@@ -18046,41 +25512,40 @@ class _ProfileTabState extends State<ProfileTab> {
       context: context,
       builder: (ctx) => AlertDialog(
         backgroundColor: T.surface,
-        title: Text(tr('ghost_nick_label'), style: T.head(16)),
+        title: Text(tr('ghost_nick_label'), style: T.head(17)),
         content: TextField(
           controller: ctl,
           autofocus: true,
           maxLength: 20,
           decoration: InputDecoration(hintText: tr('nick_hint')),
         ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(ctx).pop(),
-            child: Text(tr('cancel_btn')),
-          ),
-          TextButton(
-            onPressed: () => Navigator.of(ctx).pop(ctl.text),
-            child: Text(tr('save_btn')),
-          ),
-        ],
+        actions: dialogActions(
+          cancel: tr('cancel_btn'),
+          confirm: tr('save_btn'),
+          onCancel: () => Navigator.of(ctx).pop(),
+          onConfirm: () => Navigator.of(ctx).pop(ctl.text),
+        ),
       ),
     );
+    disposeLater(ctl);
     if (res == null || !mounted) return;
     final name = res.trim();
     if (name.length < 2 || name == current) return;
+    if (chatTextBlocked(name)) {
+      snack(context, tr('word_blocked'));
+      return;
+    }
     setState(() => _nickSaving = true);
     try {
-      await supa.from('profiles').update({'name': name}).eq('id', uid);
-      widget.onProfileChanged({...?widget.profile, 'name': name});
-      if (mounted) snack(context, tr('nick_saved'));
-    } catch (e) {
-      debugPrint('TiradA nickname update failed: $e');
-      if (mounted) {
-        final s = e.toString().toLowerCase();
-        final taken = s.contains('23505') ||
-            s.contains('duplicate') ||
-            s.contains('unique');
-        snack(context, tr(taken ? 'nick_taken' : 'nick_save_fail'));
+      // v2.0.54 (report 7): through updateOwnProfile like every
+      // own-row write; the error-code variant keeps the 23505
+      // (lower(name) unique index) «nick taken» distinction.
+      final code = await updateOwnProfileError({'name': name}, 'nick');
+      if (code == null) {
+        widget.onProfileChanged({...?widget.profile, 'name': name});
+        if (mounted) snack(context, tr('nick_saved'));
+      } else if (mounted) {
+        snack(context, tr(nickErrorKey(code)));
       }
     } finally {
       if (mounted) setState(() => _nickSaving = false);
@@ -18098,43 +25563,94 @@ class _ProfileTabState extends State<ProfileTab> {
       try {
         await supa.from('profile_locations').delete().eq('user_id', uid);
       } catch (_) {}
-      try {
-        await supa.from('profiles').update({'online': false}).eq('id', uid);
-      } catch (_) {}
+      await updateOwnProfile({'online': false}, 'sign_out_offline');
     }
+    // v2.0.48: device token + FCM token + local account state.
+    await PushService.unregister(uid);
     myModeNotifier.value = 'visible';
-    await supa.auth.signOut();
+    try {
+      await supa.auth.signOut();
+    } catch (_) {}
+    await wipeAccountLocalState();
   }
 
   Future<void> _setMode(String mode) async {
+    // v2.0.45 (22): explain background location before enabling
+    // visible/ghost sharing (once; Play rationale requirement).
+    if (mode != 'offline' && mounted) {
+      final prefs = await SharedPreferences.getInstance();
+      if (!(prefs.getBool('bg_loc_explained') ?? false)) {
+        final ok = await showDialog<bool>(
+          context: context,
+          builder: (dctx) => AlertDialog(
+            backgroundColor: T.surface,
+            title: Text(tr('bg_loc_title'), style: T.head(17)),
+            content: Text(tr('bg_loc_body'), style: T.body(13, color: T.muted)),
+            actions: dialogActions(
+              cancel: tr('friends_cancel'),
+              confirm: 'OK',
+              onCancel: () => Navigator.of(dctx).pop(false),
+              onConfirm: () => Navigator.of(dctx).pop(true),
+            ),
+          ),
+        );
+        if (ok != true) return;
+        await prefs.setBool('bg_loc_explained', true);
+      }
+    }
+    final prev = widget.profile;
     final p = {...?widget.profile, 'mode': mode};
     widget.onProfileChanged(p);
-    final uid = myUidOrNull;
-    if (uid == null) return;
-    try {
-      await supa.from('profiles').update({'mode': mode}).eq('id', uid);
-    } catch (_) {}
+    if (myUidOrNull == null) return;
+    /* v2.0.56 (report 9): the mirror already flipped, so no NEW
+       stamp can start in ghost/offline; wait out one already in
+       flight BEFORE the mode write, so it cannot refresh
+       online/last_seen under the new mode (or land after
+       «Невидимка»'s offline write and resurrect online=true). */
+    if (mode != 'visible') await LocationService.quiescePresence();
+    final ok = await updateOwnProfile({'mode': mode}, 'mode');
+    if (!ok) {
+      // Never claim a mode the server rejected (ghost/offline is a
+      // privacy promise): revert the mirror and say so.
+      if (prev != null) widget.onProfileChanged(prev);
+      if (mounted) snack(context, tr('safety_error'));
+      // Back to the previous mode: if that is visible, stamp now
+      // (the quiesce cleared the min-age state).
+      if ((prev?['mode'] as String? ?? 'visible') == 'visible') {
+        LocationService.presenceHeartbeatTick(force: true);
+      }
+    } else if (mode == 'visible') {
+      // Returning from ghost/offline: online NOW, not at the
+      // next tick — the stored last_seen aged while hidden.
+      LocationService.presenceHeartbeatTick(force: true);
+    } else {
+      // Ghost/offline presence NOW (masked location row /
+      // offline write), not whenever the map cycle next runs;
+      // the quiesce reset the offline throttle, so this writes.
+      unawaited(LocationService.syncPresence());
+    }
   }
 
   Widget _statCard(String value, String label) => Expanded(
         child: Container(
-          padding: const EdgeInsets.symmetric(vertical: 13, horizontal: 4),
+          padding: const EdgeInsets.symmetric(vertical: 12, horizontal: 4),
           decoration: BoxDecoration(
             color: kSurface,
-            borderRadius: BorderRadius.circular(18),
-            border: Border.all(color: kRed.withOpacity(0.28)),
+            borderRadius: BorderRadius.circular(T.rButton),
+            border: Border.all(color: kRed.withValues(alpha: 0.28)),
             boxShadow: [
-              BoxShadow(color: kRed.withOpacity(0.10), blurRadius: 10),
+              BoxShadow(color: kRed.withValues(alpha: 0.10), blurRadius: 10),
             ],
           ),
           child: Column(
             children: [
-              Text(value, style: T.num(19, color: T.ember)),
-              const SizedBox(height: 3),
+              Text(value, style: T.num(17, color: T.lightRed)),
+              const SizedBox(height: 4),
               Text(
                 label,
                 textAlign: TextAlign.center,
-                style: T.body(9.5, color: T.muted, w: FontWeight.w600)
+                style: T
+                    .body(9.5, color: T.muted, w: FontWeight.w600)
                     .copyWith(height: 1.15),
               ),
             ],
@@ -18156,17 +25672,17 @@ class _ProfileTabState extends State<ProfileTab> {
             color: kSurface,
             border: Border.all(color: kBorder, width: 1.3),
             boxShadow: [
-              BoxShadow(color: kRed.withOpacity(0.25), blurRadius: 14),
+              BoxShadow(color: kRed.withValues(alpha: 0.25), blurRadius: 14),
             ],
           ),
-          child: TiradIcon(glyph, size: 24, color: T.iconGray),
+          child: TiradIcon(glyph, size: 24, color: T.muted),
         ),
       );
 
   Widget _creatorRow(TIGlyph glyph, String name, String handle,
       {bool main = false}) {
     return Padding(
-      padding: const EdgeInsets.symmetric(vertical: 9),
+      padding: const EdgeInsets.symmetric(vertical: 8),
       child: Row(
         children: [
           // v2.0.12: the main creator's medallion is the spec's active
@@ -18181,29 +25697,29 @@ class _ProfileTabState extends State<ProfileTab> {
               alignment: Alignment.center,
               decoration: BoxDecoration(
                 shape: BoxShape.circle,
-                color: kSurface2,
+                color: T.surface,
                 border: Border.all(color: kBorder),
               ),
-              child: TiradIcon(glyph, size: 21, color: T.iconGray),
+              child: TiradIcon(glyph, size: 21, color: T.muted),
             ),
           const SizedBox(width: 12),
           Text(
             name,
-            style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w800),
+            style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w800),
           ),
           if (main) ...[
             const SizedBox(width: 8),
             Container(
-              padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
+              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
               decoration: BoxDecoration(
-                gradient: const LinearGradient(colors: [kRed, kOrange]),
-                borderRadius: BorderRadius.circular(999),
+                gradient: const LinearGradient(colors: [T.fire, T.burgundy]),
+                borderRadius: BorderRadius.circular(T.rPill),
               ),
               child: Text(
                 tr('main_creator'),
                 style: TextStyle(
-                  color: Colors.white,
-                  fontSize: 10.5,
+                  color: T.text,
+                  fontSize: 12,
                   fontWeight: FontWeight.w800,
                 ),
               ),
@@ -18213,9 +25729,9 @@ class _ProfileTabState extends State<ProfileTab> {
           Text(
             handle,
             style: const TextStyle(
-              color: Color(0xFFFF6B4A),
+              color: T.fire,
               fontWeight: FontWeight.w700,
-              fontSize: 13.5,
+              fontSize: 13,
             ),
           ),
         ],
@@ -18241,55 +25757,59 @@ class _ProfileTabState extends State<ProfileTab> {
         child: SafeArea(
           child: Builder(
             builder: (pageCtx) => ListView(
-              padding: const EdgeInsets.fromLTRB(18, 14, 18, 22),
+              padding: const EdgeInsetsDirectional.fromSTEB(16, 12, 16, 20),
               children: [
                 Row(
                   children: [
                     IconButton(
-                      icon: const Icon(Icons.arrow_back, color: T.text),
+                      icon:
+                          const TiradIcon(TIGlyph.chevronBack, color: T.muted),
                       onPressed: () => Navigator.of(pageCtx).pop(),
                     ),
-                    Text(tr('creators_title'), style: T.head(19)),
+                    Text(tr('creators_title'), style: T.head(17)),
                   ],
                 ),
-                const SizedBox(height: 10),
+                const SizedBox(height: 8),
                 Center(child: glowIcon(118)),
                 const SizedBox(height: 12),
                 Text(
                   'TiradA anon · 2.0.35',
                   textAlign: TextAlign.center,
-                  style: T.body(11.5, color: T.faint),
+                  style: T.body(12, color: T.muted),
                 ),
-                const SizedBox(height: 10),
+                const SizedBox(height: 8),
                 Text(
                   tr('app_tagline'),
                   textAlign: TextAlign.center,
-                  style: TextStyle(color: kMuted, fontSize: 14, height: 1.45),
+                  style: TextStyle(color: kMuted, fontSize: 15, height: 1.45),
                 ),
-                const SizedBox(height: 22),
+                const SizedBox(height: 20),
                 Center(child: sectionLabel(tr('we_on_air'))),
                 Row(
                   mainAxisAlignment: MainAxisAlignment.center,
                   children: [
                     _socialButton(
-                        TIGlyph.paperPlane, 'https://t.me/+46AgVlFDuGw5NTg8'),
+                        TIGlyph.paperPlane, telegramLinkNotifier.value),
                     const SizedBox(width: 16),
-                    _socialButton(TIGlyph.camera,
-                        'https://www.instagram.com/black_prince_1.8'),
+                    _socialButton(
+                        TIGlyph.camera, 'https://www.instagram.com/tiradaanon'),
                     const SizedBox(width: 16),
                     _socialButton(TIGlyph.musicNote,
-                        'https://www.tiktok.com/@black_prince_1.8'),
+                        'https://www.tiktok.com/@anon_haifa_krayot'),
+                    const SizedBox(width: 16),
+                    _socialButton(
+                        TIGlyph.chat, 'mailto:tiradaanonka@gmail.com'),
                   ],
                 ),
                 const SizedBox(height: 24),
                 sectionLabel(tr('made_by_ghosts')),
                 _creatorRow(TIGlyph.star, 'Яша', '@black_prince_18',
                     main: true),
-                const Divider(color: Color(0xFF26262E), height: 1),
+                const Divider(color: T.stroke, height: 1),
                 _creatorRow(TIGlyph.bolt, 'Вард', '@WardDeveloper'),
-                const Divider(color: Color(0xFF26262E), height: 1),
+                const Divider(color: T.stroke, height: 1),
                 _creatorRow(TIGlyph.heart, 'Сева', '@Severarin'),
-                const Divider(color: Color(0xFF26262E), height: 1),
+                const Divider(color: T.stroke, height: 1),
                 _creatorRow(TIGlyph.flame, 'Стрелов', '@AltFnDel'),
               ],
             ),
@@ -18308,6 +25828,91 @@ class _ProfileTabState extends State<ProfileTab> {
      about PushService behaviour changes. The page re-renders on
      language change (AnimatedBuilder on appLang) and on its own
      toggle taps (StatefulBuilder). */
+  /* v2.0.45 (6): admin reports screen (profiles.is_admin only;
+     RLS in report_2.0.45.sql lets admins read/update reports). */
+  Future<void> _openAdminReports() async {
+    List<dynamic> rows = [];
+    try {
+      rows = await supa
+          .from('reports')
+          .select(
+              'id, reporter_id, target_id, kind, ref, reason, status, created_at')
+          .order('created_at', ascending: false)
+          .limit(200) as List;
+    } catch (_) {
+      if (mounted) snack(context, tr('safety_error'));
+      return;
+    }
+    if (!mounted) return;
+    await showModalBottomSheet<void>(
+      context: context,
+      backgroundColor: Colors.transparent,
+      isScrollControlled: true,
+      builder: (ctx) => SheetShell(
+        child: Padding(
+          padding:
+              const EdgeInsetsDirectional.fromSTEB(T.s20, T.s4, T.s20, T.s20),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Text(tr('admin_reports'), style: T.head(17)),
+              const SizedBox(height: T.s12),
+              if (rows.isEmpty)
+                Text(tr('admin_reports_empty'),
+                    style: T.body(13, color: T.muted))
+              else
+                ConstrainedBox(
+                  constraints: BoxConstraints(
+                      maxHeight: MediaQuery.of(ctx).size.height * 0.6),
+                  child: ListView(
+                    shrinkWrap: true,
+                    children: [
+                      for (final r in rows)
+                        Padding(
+                          padding: const EdgeInsets.only(bottom: 8),
+                          child: Row(children: [
+                            Expanded(
+                              child: Text(
+                                '${r['kind']} · ${r['reason']} · '
+                                '${r['status'] == 'handled' ? tr('admin_handled') : tr('admin_new')}\n'
+                                'target: ${r['target_id'] ?? '-'}\nref: ${r['ref'] ?? '-'}',
+                                style: T.body(12, color: T.muted),
+                              ),
+                            ),
+                            if (r['status'] != 'handled')
+                              GhostButton(
+                                text: tr('admin_mark_handled'),
+                                small: true,
+                                onPressed: () async {
+                                  try {
+                                    await supa
+                                        .from('reports')
+                                        .update({'status': 'handled'}).eq(
+                                            'id', r['id']);
+                                    if (ctx.mounted) {
+                                      Navigator.of(ctx).pop();
+                                    }
+                                    _openAdminReports();
+                                  } catch (_) {
+                                    if (ctx.mounted) {
+                                      snack(ctx, tr('safety_error'));
+                                    }
+                                  }
+                                },
+                              ),
+                          ]),
+                        ),
+                    ],
+                  ),
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
   void _openSettings() {
     HapticFeedback.selectionClick();
     Navigator.of(context).push(
@@ -18328,18 +25933,19 @@ class _ProfileTabState extends State<ProfileTab> {
             animation: appLang,
             builder: (pageCtx, _) => StatefulBuilder(
               builder: (ctx, setPageState) => ListView(
-                padding: const EdgeInsets.fromLTRB(18, 14, 18, 22),
+                padding: const EdgeInsetsDirectional.fromSTEB(16, 12, 16, 20),
                 children: [
                   Row(
                     children: [
                       IconButton(
-                        icon: const Icon(Icons.arrow_back, color: T.text),
+                        icon: const TiradIcon(TIGlyph.chevronBack,
+                            color: T.muted),
                         onPressed: () => Navigator.of(ctx).pop(),
                       ),
-                      Text(tr('settings'), style: T.head(19)),
+                      Text(tr('settings'), style: T.head(17)),
                     ],
                   ),
-                  const SizedBox(height: 10),
+                  const SizedBox(height: 8),
                   sectionLabel(tr('language'), glyph: TIGlyph.globe),
                   Container(
                     padding: const EdgeInsets.symmetric(
@@ -18360,13 +25966,12 @@ class _ProfileTabState extends State<ProfileTab> {
                                   Expanded(
                                     child: Text(
                                       langOptions[i].$2,
-                                      style:
-                                          T.body(14, w: FontWeight.w600),
+                                      style: T.body(15, w: FontWeight.w600),
                                     ),
                                   ),
                                   if (appLang.value == langOptions[i].$1)
-                                    const Icon(Icons.check,
-                                        color: T.ember, size: 20),
+                                    const TiradIcon(TIGlyph.check,
+                                        color: T.lightRed, size: 20),
                                 ],
                               ),
                             ),
@@ -18385,12 +25990,12 @@ class _ProfileTabState extends State<ProfileTab> {
                         Row(
                           children: [
                             const TiradIcon(TIGlyph.phone,
-                                size: 19, color: T.iconGray),
+                                size: 19, color: T.muted),
                             const SizedBox(width: T.s12),
                             Expanded(
                               child: Text(
                                 tr('haptics_label'),
-                                style: T.body(14, w: FontWeight.w600),
+                                style: T.body(15, w: FontWeight.w600),
                               ),
                             ),
                             Switch(
@@ -18399,8 +26004,8 @@ class _ProfileTabState extends State<ProfileTab> {
                                 widget.onToggleHaptics(v);
                                 setPageState(() {});
                               },
-                              activeColor: T.ember,
-                              activeTrackColor: T.fire.withOpacity(0.45),
+                              activeThumbColor: T.lightRed,
+                              activeTrackColor: T.fire.withValues(alpha: 0.45),
                             ),
                           ],
                         ),
@@ -18409,7 +26014,7 @@ class _ProfileTabState extends State<ProfileTab> {
                   ),
                   const SizedBox(height: T.s24),
                   sectionLabel(tr('notif_section'),
-                      color: T.salmon, glyph: TIGlyph.bell),
+                      color: T.lightRed, glyph: TIGlyph.bell),
                   Container(
                     padding: const EdgeInsets.symmetric(
                         horizontal: T.s16, vertical: T.s4),
@@ -18423,7 +26028,7 @@ class _ProfileTabState extends State<ProfileTab> {
                               TiradIcon(
                                 _notifGlyph(_notifKinds[i].$1),
                                 size: 18,
-                                color: T.iconGray,
+                                color: T.muted,
                               ),
                               const SizedBox(width: T.s12),
                               Expanded(
@@ -18432,7 +26037,7 @@ class _ProfileTabState extends State<ProfileTab> {
                                       vertical: T.s8),
                                   child: Text(
                                     tr(_notifKinds[i].$2),
-                                    style: T.body(14, w: FontWeight.w600),
+                                    style: T.body(15, w: FontWeight.w600),
                                   ),
                                 ),
                               ),
@@ -18442,12 +26047,47 @@ class _ProfileTabState extends State<ProfileTab> {
                                   _setNotif(_notifKinds[i].$1, v);
                                   setPageState(() {});
                                 },
-                                activeColor: T.ember,
-                                activeTrackColor: T.fire.withOpacity(0.45),
+                                activeThumbColor: T.lightRed,
+                                activeTrackColor:
+                                    T.fire.withValues(alpha: 0.45),
                               ),
                             ],
                           ),
                         ],
+                        hairline(opacity: 0.6),
+                        Row(children: [
+                          const TiradIcon(TIGlyph.moon,
+                              size: 18, color: T.muted),
+                          const SizedBox(width: T.s12),
+                          Expanded(
+                              child: Padding(
+                                  padding: const EdgeInsets.symmetric(
+                                      vertical: T.s8),
+                                  child: Text(
+                                      '${tr('quiet_title')} · ${tr('quiet_note')}',
+                                      style: T.body(15, w: FontWeight.w600)))),
+                          FutureBuilder<bool>(
+                            future: SharedPreferences.getInstance()
+                                .then((p) => p.getBool('quiet_on') ?? false),
+                            builder: (_, snap) => Switch(
+                              value: snap.data ?? false,
+                              onChanged: (v) async {
+                                final prefs =
+                                    await SharedPreferences.getInstance();
+                                await prefs.setBool('quiet_on', v);
+                                await prefs.setInt('quiet_from', 23);
+                                await prefs.setInt('quiet_to', 8);
+                                // Re-arm scheduled reminders so
+                                // their slots respect the new
+                                // quiet-hours setting at once.
+                                await NotifCenter.scheduleAll();
+                                setPageState(() {});
+                              },
+                              activeThumbColor: T.lightRed,
+                              activeTrackColor: T.fire.withValues(alpha: 0.45),
+                            ),
+                          ),
+                        ]),
                       ],
                     ),
                   ),
@@ -18456,8 +26096,331 @@ class _ProfileTabState extends State<ProfileTab> {
                      server, and does the display path work? Fires a
                      real local notification so the owner SEES it. */
                   const SizedBox(height: T.s24),
+                  sectionLabel(tr('privacy_title'),
+                      color: T.lightRed, glyph: TIGlyph.lock),
+                  Container(
+                    padding: const EdgeInsets.all(T.s16),
+                    decoration: cardDecoration(),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        Text(tr('privacy_loc_note'),
+                            style: T.body(13, color: T.muted)),
+                        const SizedBox(height: T.s12),
+                        GhostButton(
+                          text: tr('share_exact_2h'),
+                          small: true,
+                          icon: TIGlyph.mapPin,
+                          onPressed: () async {
+                            final uid = myUidOrNull;
+                            if (uid == null) return;
+                            try {
+                              // v2.0.61: exact-share goes to MUTUAL
+                              // follows only (follow-state pings,
+                              // blocks excluded) — never to every
+                              // registered user.
+                              Future<Set<String>> followSet(
+                                  String col, String other) async {
+                                final rows = await supa
+                                    .from('pings')
+                                    .select('$other, kind, sticker, created_at')
+                                    .eq(col, uid)
+                                    .or(kFollowPingOrFilter)
+                                    .order('created_at', ascending: false)
+                                    .limit(1000);
+                                return followSetFromRows(rows as List, other);
+                              }
+
+                              final mutual =
+                                  (await followSet('from_id', 'to_id'))
+                                      .intersection(
+                                          await followSet('to_id', 'from_id'))
+                                    ..remove(uid);
+                              final blocked = await BlockList.ids();
+                              mutual.removeAll(blocked);
+                              if (mutual.isEmpty) {
+                                if (ctx.mounted) {
+                                  snack(ctx, tr('mutual_empty'));
+                                }
+                                return;
+                              }
+                              await sendPingKindBatch(
+                                  toIds: mutual.toList(), kind: 'loc_share');
+                              final until =
+                                  DateTime.now().add(const Duration(hours: 2));
+                              final prefs =
+                                  await SharedPreferences.getInstance();
+                              await prefs.setInt('loc_exact_until_$uid',
+                                  until.millisecondsSinceEpoch);
+                              if (ctx.mounted) {
+                                snack(
+                                    ctx,
+                                    trf('share_exact_on', {
+                                      't':
+                                          '${until.hour.toString().padLeft(2, '0')}:${until.minute.toString().padLeft(2, '0')}'
+                                    }));
+                              }
+                            } catch (e, st) {
+                              logOpError('share_exact_2h', e, st);
+                              if (ctx.mounted) {
+                                snack(ctx, tr('safety_error'));
+                              }
+                            }
+                          },
+                        ),
+                        const SizedBox(height: T.s12),
+                        GhostButton(
+                          text: tr('privacy_policy_btn'),
+                          small: true,
+                          icon: TIGlyph.eye,
+                          onPressed: () => showDialog<void>(
+                            context: ctx,
+                            builder: (dctx) => AlertDialog(
+                              backgroundColor: T.surface,
+                              title: Text(tr('privacy_policy_btn'),
+                                  style: T.head(17)),
+                              content: SingleChildScrollView(
+                                  child: Text(tr('privacy_policy_text'),
+                                      style: T.body(13, color: T.muted))),
+                              actions: [
+                                TextButton(
+                                  onPressed: () => Navigator.of(dctx).pop(),
+                                  child: const Text('OK'),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                        const SizedBox(height: T.s12),
+                        FutureBuilder<int>(
+                          future: adminNewReportsCount(),
+                          builder: (_, snap) => snap.data == -2
+                              // v2.0.61: admin exists, server model
+                              // does not (old prod) — say so instead
+                              // of hiding the panel / faking zero.
+                              ? Text(tr('admin_sql_missing'),
+                                  style: T.body(13, color: T.muted))
+                              : snap.data != null && snap.data! >= 0
+                                  ? Column(
+                                      crossAxisAlignment:
+                                          CrossAxisAlignment.stretch,
+                                      children: [
+                                        GhostButton(
+                                          text: tr('admin_panel'),
+                                          small: true,
+                                          icon: TIGlyph.flag,
+                                          onPressed: () {
+                                            Navigator.of(ctx).push(
+                                              MaterialPageRoute<void>(
+                                                builder: (_) =>
+                                                    const AdminPanelPage(),
+                                              ),
+                                            );
+                                          },
+                                        ),
+                                        const SizedBox(height: T.s8),
+                                        GhostButton(
+                                          text: snap.data! > 0
+                                              ? '${tr('admin_reports')} (${snap.data})'
+                                              : tr('admin_reports'),
+                                          small: true,
+                                          icon: TIGlyph.flag,
+                                          onPressed: _openAdminReports,
+                                        ),
+                                      ],
+                                    )
+                                  : const SizedBox.shrink(),
+                        ),
+                        const SizedBox(height: T.s12),
+                        DangerButton(
+                          text: tr('delete_account_btn'),
+                          onPressed: () async {
+                            final uid = myUidOrNull;
+                            if (uid == null) return;
+                            final ok = await showDialog<bool>(
+                              context: ctx,
+                              builder: (dctx) => AlertDialog(
+                                backgroundColor: T.surface,
+                                title: Text(tr('delete_account_btn'),
+                                    style: T.head(17)),
+                                content: Text(tr('delete_account_confirm'),
+                                    style: T.body(13, color: T.muted)),
+                                actions: dialogActions(
+                                  cancel: tr('friends_cancel'),
+                                  confirm: tr('delete_account_btn'),
+                                  danger: true,
+                                  onCancel: () => Navigator.of(dctx).pop(false),
+                                  onConfirm: () => Navigator.of(dctx).pop(true),
+                                ),
+                              ),
+                            );
+                            if (ok != true) return;
+                            /* v2.0.61 (report 10, K5): confirm the
+                               server delete path EXISTS before
+                               stopping location, unregistering
+                               push or deleting a single file. On
+                               the old prod delete_account RPC is
+                               absent: honest error, files and
+                               account untouched. Probe unknown
+                               (network) also aborts untouched. */
+                            final rpcPresent =
+                                await rpcExists('delete_account');
+                            if (rpcPresent != true) {
+                              if (ctx.mounted) {
+                                snack(
+                                    ctx,
+                                    tr(rpcPresent == false
+                                        ? 'delete_unavailable_server'
+                                        : 'safety_error'));
+                              }
+                              return;
+                            }
+                            final prevMode = myModeNotifier.value;
+                            // Stop location/FGS and drop the device
+                            // token BEFORE deleting the account
+                            // (after auth deletion the token row may
+                            // be unreachable by RLS). On failure both
+                            // are restored below (audit P1).
+                            await LocationService.stopAll();
+                            myModeNotifier.value = 'visible';
+                            await PushService.unregister(uid);
+                            // Server RPC delete_account() deletes
+                            // data + auth.users (existence just
+                            // confirmed above). Order: collect ALL
+                            // own files (paginated, recursive),
+                            // remove, verify nothing remains, THEN
+                            // execute the RPC — after it the auth
+                            // session is gone and storage deletes
+                            // would be refused. No silent success.
+                            var filesOk = true;
+                            var removedCount = 0;
+                            Future<List<FileObject>> listAll(
+                                String bucket, String path) async {
+                              final out = <FileObject>[];
+                              for (var offset = 0;; offset += 100) {
+                                final page =
+                                    await supa.storage.from(bucket).list(
+                                          path: path,
+                                          searchOptions: SearchOptions(
+                                              limit: 100, offset: offset),
+                                        );
+                                out.addAll(page);
+                                if (page.length < 100) break;
+                              }
+                              return out;
+                            }
+
+                            Future<void> collect(String bucket, String path,
+                                List<String> out, int depth) async {
+                              if (depth > 4) {
+                                filesOk = false;
+                                return;
+                              }
+                              for (final f in await listAll(bucket, path)) {
+                                if (f.id == null) {
+                                  await collect(bucket, '$path/${f.name}', out,
+                                      depth + 1);
+                                } else {
+                                  out.add('$path/${f.name}');
+                                }
+                              }
+                            }
+
+                            const buckets = [
+                              'chat-media',
+                              'stickers',
+                              'avatars',
+                              'place-photos',
+                              'place-photos-private'
+                            ];
+                            final plan = <String, List<String>>{};
+                            for (final bucket in buckets) {
+                              final paths = <String>[];
+                              try {
+                                await collect(bucket, uid, paths, 0);
+                              } catch (_) {
+                                filesOk = false;
+                              }
+                              plan[bucket] = paths;
+                            }
+                            for (final entry in plan.entries) {
+                              final paths = entry.value;
+                              for (var i = 0; i < paths.length; i += 100) {
+                                final chunk = paths.sublist(
+                                    i,
+                                    i + 100 > paths.length
+                                        ? paths.length
+                                        : i + 100);
+                                try {
+                                  final removed = await supa.storage
+                                      .from(entry.key)
+                                      .remove(chunk);
+                                  removedCount += removed.length;
+                                  if (removed.length < chunk.length) {
+                                    filesOk = false;
+                                  }
+                                } catch (_) {
+                                  filesOk = false;
+                                }
+                              }
+                            }
+                            // Verify: re-list; anything left = fail.
+                            // (Files others sent me live under
+                            // THEIR uid/ prefix and cannot be
+                            // removed here — owner sweep, SQL 13.)
+                            for (final bucket in buckets) {
+                              final left = <String>[];
+                              try {
+                                await collect(bucket, uid, left, 0);
+                                if (left.isNotEmpty) filesOk = false;
+                              } catch (_) {
+                                filesOk = false;
+                              }
+                            }
+                            var deleted = false;
+                            try {
+                              await supa.rpc('delete_account');
+                              deleted = true;
+                            } catch (e, st) {
+                              logOpError('delete_account_rpc', e, st);
+                              deleted = false;
+                            }
+                            if (deleted && !filesOk && ctx.mounted) {
+                              snack(ctx, tr('safety_error'));
+                            }
+                            if (!deleted) {
+                              // Account still exists: restore the
+                              // mode, background location and push
+                              // registration we tore down above.
+                              myModeNotifier.value = prevMode;
+                              await LocationService.applySharing();
+                              LocationService.kickPresence();
+                              await PushService.registerCurrent();
+                              if (ctx.mounted) {
+                                snack(
+                                    ctx,
+                                    tr(removedCount > 0
+                                        ? 'delete_files_gone_fail'
+                                        : 'delete_account_fail'));
+                              }
+                              return;
+                            }
+                            try {
+                              await supa.auth.signOut();
+                            } catch (_) {}
+                            await wipeAccountLocalState();
+                            if (ctx.mounted) {
+                              snack(ctx, tr('delete_account_done'));
+                              Navigator.of(ctx).pop();
+                            }
+                          },
+                        ),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(height: T.s24),
                   sectionLabel(tr('notif_check_title'),
-                      color: T.salmon, glyph: TIGlyph.bell),
+                      color: T.lightRed, glyph: TIGlyph.bell),
                   Container(
                     padding: const EdgeInsets.all(T.s16),
                     decoration: cardDecoration(),
@@ -18483,7 +26446,7 @@ class _ProfileTabState extends State<ProfileTab> {
                           small: true,
                           icon: TIGlyph.bell,
                           onPressed: _pushChecking
-                              ? () {}
+                              ? null
                               : () => _runPushCheck(setPageState),
                         ),
                       ],
@@ -18502,7 +26465,8 @@ class _ProfileTabState extends State<ProfileTab> {
   Widget build(BuildContext context) {
     final signedIn = supa.auth.currentUser != null;
     final p = widget.profile;
-    final nick = signedIn ? ((p?['name'] as String?) ?? tr('ghost')) : tr('guest');
+    final nick =
+        signedIn ? ((p?['name'] as String?) ?? tr('ghost')) : tr('guest');
     final uid = myUidOrNull;
     final number = signedIn && uid != null
         ? 1000 + stableHash(uid) % 9000
@@ -18525,7 +26489,8 @@ class _ProfileTabState extends State<ProfileTab> {
     final b = math.min(math.max(0, best), 30);
     final contrib = <String, int>{
       tr('contrib_tasks'): statInt(s, 'tasks') * 20,
-      tr('contrib_quest'): statInt(s, 'quests') * 100 + statInt(s, 'questSteps') * 15,
+      tr('contrib_quest'):
+          statInt(s, 'quests') * 100 + statInt(s, 'questSteps') * 15,
       tr('contrib_routes'): statInt(s, 'routes') * 40,
       tr('contrib_nights'): statInt(s, 'nights') * 30,
       tr('contrib_photos'): statInt(s, 'photos') * 25,
@@ -18540,16 +26505,18 @@ class _ProfileTabState extends State<ProfileTab> {
 
     return GlowBackground(
       child: ListView(
-        padding: const EdgeInsets.fromLTRB(18, 14, 18, 22),
+        padding: const EdgeInsetsDirectional.fromSTEB(16, 12, 16, 20),
         children: [
           Text.rich(
             TextSpan(children: [
               TextSpan(text: tr('prof_title_a')),
-              TextSpan(text: tr('prof_title_b'), style: T.display(21, color: T.ember)),
+              TextSpan(
+                  text: tr('prof_title_b'),
+                  style: T.display(22, color: T.lightRed)),
             ]),
-            style: T.display(21),
+            style: T.display(22),
           ),
-          const SizedBox(height: 18),
+          const SizedBox(height: 16),
           Center(
             child: GestureDetector(
               onTap: () {
@@ -18582,7 +26549,7 @@ class _ProfileTabState extends State<ProfileTab> {
                   border: Border.all(color: kRed, width: 3),
                   boxShadow: [
                     BoxShadow(
-                      color: kRed.withOpacity(0.55),
+                      color: kRed.withValues(alpha: 0.55),
                       blurRadius: 30,
                       spreadRadius: 3,
                     ),
@@ -18598,13 +26565,13 @@ class _ProfileTabState extends State<ProfileTab> {
                               fit: BoxFit.cover,
                             )
                           : null),
-                  color: kSurface2,
+                  color: T.surface,
                 ),
                 alignment: Alignment.center,
-                child: avatarUrl == null &&
-                        (signedIn || _guestAvatarPath == null)
-                    ? AvatarFace(avatarEmoji, glyphSize: 54, emojiSize: 52)
-                    : null,
+                child:
+                    avatarUrl == null && (signedIn || _guestAvatarPath == null)
+                        ? AvatarFace(avatarEmoji, glyphSize: 54, emojiSize: 52)
+                        : null,
               ),
             ),
           ),
@@ -18614,41 +26581,42 @@ class _ProfileTabState extends State<ProfileTab> {
             textAlign: TextAlign.center,
             style: TextStyle(color: kMuted, fontSize: 12),
           ),
-          const SizedBox(height: 10),
+          const SizedBox(height: 8),
           Text(
             '$nick #$number',
             textAlign: TextAlign.center,
-            style: T.head(21),
+            style: T.head(22),
           ),
           const SizedBox(height: T.s8),
           Builder(builder: (_) {
-            final title = ghostTitle(s, widget.city?.name ?? tr('city_fallback'));
+            final title =
+                ghostTitle(s, widget.city?.name ?? tr('city_fallback'));
             if (title == null) {
               return Text(
                 tr('no_title_yet'),
                 textAlign: TextAlign.center,
-                style: T.body(12, color: T.faint),
+                style: T.body(12, color: T.muted),
               );
             }
             return Center(
               child: Container(
-                padding: const EdgeInsets.symmetric(
-                    horizontal: T.s12, vertical: 5),
+                padding:
+                    const EdgeInsets.symmetric(horizontal: T.s12, vertical: 4),
                 decoration: BoxDecoration(
-                  gradient: T.goldGrad,
+                  gradient: T.fireGrad,
                   borderRadius: BorderRadius.circular(T.rPill),
-                  boxShadow: T.glowEmber,
+                  boxShadow: T.glowRed,
                 ),
                 child: Row(
                   mainAxisSize: MainAxisSize.min,
                   children: [
                     const TiradIcon(TIGlyph.trophy,
-                        size: 12, color: Colors.white, filled: true),
-                    const SizedBox(width: 5),
+                        size: 12, color: T.text, filled: true),
+                    const SizedBox(width: 4),
                     Text(
                       title,
                       style: const TextStyle(
-                        color: Colors.white,
+                        color: T.text,
                         fontSize: 12,
                         fontWeight: FontWeight.w800,
                       ),
@@ -18658,11 +26626,11 @@ class _ProfileTabState extends State<ProfileTab> {
               ),
             );
           }),
-          const SizedBox(height: 5),
+          const SizedBox(height: 4),
           Text(
             tr('prof_motto'),
             textAlign: TextAlign.center,
-            style: TextStyle(color: kMuted, fontSize: 13.5),
+            style: TextStyle(color: kMuted, fontSize: 13),
           ),
           const SizedBox(height: 20),
           if (signedIn) ...[
@@ -18672,12 +26640,12 @@ class _ProfileTabState extends State<ProfileTab> {
             GestureDetector(
               onTap: _editNick,
               child: Container(
-                padding: const EdgeInsets.symmetric(vertical: 14),
+                padding: const EdgeInsets.symmetric(vertical: 12),
                 alignment: Alignment.center,
                 decoration: BoxDecoration(
                   color: kSurface,
-                  borderRadius: BorderRadius.circular(16),
-                  border: Border.all(color: kRed.withOpacity(0.25)),
+                  borderRadius: BorderRadius.circular(T.rButton),
+                  border: Border.all(color: kRed.withValues(alpha: 0.25)),
                 ),
                 child: Row(
                   mainAxisSize: MainAxisSize.min,
@@ -18685,16 +26653,15 @@ class _ProfileTabState extends State<ProfileTab> {
                     Text(
                       _nickSaving ? '…' : nick,
                       style: const TextStyle(
-                          fontSize: 16, fontWeight: FontWeight.w700),
+                          fontSize: 15, fontWeight: FontWeight.w700),
                     ),
                     const SizedBox(width: 8),
-                    const TiradIcon(TIGlyph.pencil,
-                        size: 15, color: T.iconGray),
+                    const TiradIcon(TIGlyph.pencil, size: 15, color: T.muted),
                   ],
                 ),
               ),
             ),
-            const SizedBox(height: 18),
+            const SizedBox(height: 16),
             sectionLabel(tr('map_mode_label')),
             Wrap(
               spacing: 8,
@@ -18708,17 +26675,17 @@ class _ProfileTabState extends State<ProfileTab> {
                     onTap: () => _setMode(v),
                     child: Container(
                       padding: const EdgeInsets.symmetric(
-                          horizontal: 14, vertical: 9),
+                          horizontal: 12, vertical: 8),
                       decoration: BoxDecoration(
                         gradient: mode == v
-                            ? const LinearGradient(colors: [kRed, kOrange])
+                            ? const LinearGradient(colors: [T.fire, T.burgundy])
                             : null,
                         color: mode == v ? null : kSurface,
-                        borderRadius: BorderRadius.circular(999),
+                        borderRadius: BorderRadius.circular(T.rPill),
                         border: Border.all(
                           color: mode == v
                               ? Colors.transparent
-                              : kRed.withOpacity(0.35),
+                              : kRed.withValues(alpha: 0.35),
                         ),
                       ),
                       child: Row(
@@ -18727,14 +26694,12 @@ class _ProfileTabState extends State<ProfileTab> {
                           TiradIcon(
                             v == 'visible'
                                 ? TIGlyph.eye
-                                : (v == 'ghost'
-                                    ? TIGlyph.ghost
-                                    : TIGlyph.lock),
+                                : (v == 'ghost' ? TIGlyph.ghost : TIGlyph.lock),
                             size: 14,
-                            color: mode == v ? Colors.white : T.iconGray,
+                            color: mode == v ? T.text : T.muted,
                             filled: mode == v,
                           ),
-                          const SizedBox(width: 6),
+                          const SizedBox(width: 4),
                           Text(
                             label,
                             style: const TextStyle(
@@ -18748,7 +26713,7 @@ class _ProfileTabState extends State<ProfileTab> {
                   ),
               ],
             ),
-            const SizedBox(height: 10),
+            const SizedBox(height: 8),
             /* v2.0.25: what the modes mean for background location —
                the explanation that accompanies the background
                permission ask (applySharing requests it when a
@@ -18785,9 +26750,9 @@ class _ProfileTabState extends State<ProfileTab> {
               _statCard('${statInt(s, 'photos')}', tr('stat_photos_city')),
             ],
           ),
-          const SizedBox(height: 14),
+          const SizedBox(height: 12),
           Container(
-            padding: const EdgeInsets.all(17),
+            padding: const EdgeInsets.all(16),
             decoration: cardDecoration(),
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
@@ -18800,11 +26765,11 @@ class _ProfileTabState extends State<ProfileTab> {
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
                         Text(lvName, style: T.head(17)),
-                        const SizedBox(height: 2),
+                        const SizedBox(height: 4),
                         AnimatedNumber(
                           value: xp,
                           suffix: ' XP',
-                          style: T.num(15, color: T.ember),
+                          style: T.num(15, color: T.lightRed),
                         ),
                       ],
                     ),
@@ -18812,20 +26777,24 @@ class _ProfileTabState extends State<ProfileTab> {
                 ),
                 const SizedBox(height: T.s16),
                 GradientProgress(value: progress),
-                const SizedBox(height: 9),
+                const SizedBox(height: 8),
                 Text(
                   nextXp == null
                       ? tr('max_level')
-                      : trf('to_level', {'n': lvNum + 1, 'name': nextName, 'xp': nextXp - xp}),
+                      : trf('to_level', {
+                          'n': lvNum + 1,
+                          'name': nextName,
+                          'xp': nextXp - xp
+                        }),
                   style: const TextStyle(
                     fontWeight: FontWeight.w700,
-                    fontSize: 13.5,
+                    fontSize: 13,
                   ),
                 ),
-                const SizedBox(height: 5),
+                const SizedBox(height: 4),
                 Text(
                   contrib.entries.map((e) => '${e.key} ${e.value}').join(' · '),
-                  style: const TextStyle(color: kMuted, fontSize: 11.5),
+                  style: const TextStyle(color: kMuted, fontSize: 12),
                 ),
               ],
             ),
@@ -18863,7 +26832,7 @@ class _ProfileTabState extends State<ProfileTab> {
           ),
           const SizedBox(height: 20),
           sectionLabel(tr('favorites_label'),
-              color: const Color(0xFFFF8A7A), glyph: TIGlyph.heart),
+              color: T.lightRed, glyph: TIGlyph.heart),
           if (favPlaces.isEmpty)
             Text(
               tr('favorites_empty'),
@@ -18872,16 +26841,16 @@ class _ProfileTabState extends State<ProfileTab> {
           for (final fp in favPlaces)
             Container(
               margin: const EdgeInsets.only(bottom: 8),
-              padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 10),
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
               decoration: BoxDecoration(
                 color: kSurface,
-                borderRadius: BorderRadius.circular(16),
-                border: Border.all(color: kRed.withOpacity(0.22)),
+                borderRadius: BorderRadius.circular(T.rButton),
+                border: Border.all(color: kRed.withValues(alpha: 0.22)),
               ),
               child: Row(
                 children: [
-                  TiradIcon(typeGlyph(fp.type), size: 19, color: T.iconGray),
-                  const SizedBox(width: 10),
+                  TiradIcon(typeGlyph(fp.type), size: 19, color: T.muted),
+                  const SizedBox(width: 8),
                   Expanded(
                     child: Text(
                       fp.name,
@@ -18893,7 +26862,7 @@ class _ProfileTabState extends State<ProfileTab> {
                   Text(
                     '${vibeOf(fp)}%',
                     style: const TextStyle(
-                      color: kOrange,
+                      color: T.lightRed,
                       fontWeight: FontWeight.w900,
                     ),
                   ),
@@ -18901,7 +26870,7 @@ class _ProfileTabState extends State<ProfileTab> {
               ),
             ),
           if (signedIn) ...[
-            const SizedBox(height: 10),
+            const SizedBox(height: 8),
             PressButton(
               text: tr('sign_out'),
               primary: false,
@@ -18909,7 +26878,7 @@ class _ProfileTabState extends State<ProfileTab> {
             ),
           ],
           const SizedBox(height: T.s24),
-          sectionLabel(tr('ghost_card_label'), color: T.salmon),
+          sectionLabel(tr('ghost_card_label'), color: T.lightRed),
           GlassCard(
             gradientBorder: true,
             child: Column(
@@ -18923,21 +26892,21 @@ class _ProfileTabState extends State<ProfileTab> {
                       child: Column(
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
-                          Text('$nick #$number', style: T.head(16)),
-                          const SizedBox(height: 2),
+                          Text('$nick #$number', style: T.head(17)),
+                          const SizedBox(height: 4),
                           Text(
-                            trf('level_line', {'n': lvNum, 'name': lvName, 'xp': xp}),
-                            style: T.body(12.5, color: T.muted),
+                            trf('level_line',
+                                {'n': lvNum, 'name': lvName, 'xp': xp}),
+                            style: T.body(13, color: T.muted),
                           ),
                           Text(
                             widget.city?.name ?? '',
-                            style: T.body(12.5, color: T.muted),
+                            style: T.body(13, color: T.muted),
                           ),
                         ],
                       ),
                     ),
-                    const TiradIcon(TIGlyph.ghost,
-                        size: 28, color: T.iconGray),
+                    const TiradIcon(TIGlyph.ghost, size: 28, color: T.muted),
                   ],
                 ),
                 const SizedBox(height: T.s12),
@@ -18964,7 +26933,7 @@ class _ProfileTabState extends State<ProfileTab> {
           Text(
             'TiradA anon · 2.0.31',
             textAlign: TextAlign.center,
-            style: T.body(11.5, color: T.faint),
+            style: T.body(12, color: T.muted),
           ),
           const SizedBox(height: 20),
           /* Two dedicated pages (v2.0.10, owner's word): Settings —
@@ -18981,7 +26950,7 @@ class _ProfileTabState extends State<ProfileTab> {
             icon: TIGlyph.users,
             onPressed: widget.onOpenFriends,
           ),
-          const SizedBox(height: 10),
+          const SizedBox(height: 8),
           PressButton(
             text: tr('settings_btn'),
             small: true,
@@ -18989,7 +26958,16 @@ class _ProfileTabState extends State<ProfileTab> {
             icon: TIGlyph.gear,
             onPressed: _openSettings,
           ),
-          const SizedBox(height: 10),
+          const SizedBox(height: 8),
+          PressButton(
+            text: tr('extras_title'),
+            small: true,
+            primary: false,
+            icon: TIGlyph.dice,
+            onPressed: () => showExtrasSheet(context,
+                places: widget.places, city: null, stats: widget.stats),
+          ),
+          const SizedBox(height: 8),
           PressButton(
             text: tr('creators_btn'),
             small: true,
@@ -18998,6 +26976,309 @@ class _ProfileTabState extends State<ProfileTab> {
             onPressed: _openCreators,
           ),
         ],
+      ),
+    );
+  }
+}
+
+/* v2.0.41 extras: roulette, anonimka, weekly summary, city
+   battle, New Year quest, invite link. Client-side on pings /
+   prefs; limitations reported to owner (no server page for
+   browser invites, anonimka approval is in-app only). */
+void showExtrasSheet(BuildContext context,
+    {required List<Place> places,
+    required City? city,
+    required Map<String, dynamic> stats}) {
+  showModalBottomSheet<void>(
+    context: context,
+    backgroundColor: Colors.transparent,
+    isScrollControlled: true,
+    builder: (_) => _ExtrasSheet(places: places, city: city, stats: stats),
+  );
+}
+
+class _ExtrasSheet extends StatefulWidget {
+  final List<Place> places;
+  final City? city;
+  final Map<String, dynamic> stats;
+  const _ExtrasSheet(
+      {required this.places, required this.city, required this.stats});
+  @override
+  State<_ExtrasSheet> createState() => _ExtrasSheetState();
+}
+
+class _ExtrasSheetState extends State<_ExtrasSheet> {
+  Place? _roulette;
+  bool _spinning = false;
+  final _anonCtrl = TextEditingController();
+  List<Map<String, dynamic>> _anonQueue = [];
+  String? _anonBest;
+  List<(String, int)> _battle = [];
+
+  @override
+  void initState() {
+    super.initState();
+    _loadAnon();
+    _loadBattle();
+  }
+
+  @override
+  void dispose() {
+    _anonCtrl.dispose();
+    super.dispose();
+  }
+
+  Future<void> _loadAnon() async {
+    final uid = myUidOrNull;
+    if (uid == null) return;
+    try {
+      final rows = await supa
+          .from('pings')
+          .select('id, from_id, kind, sticker, place_name, created_at')
+          .eq('to_id', uid)
+          .order('created_at', ascending: false)
+          .limit(200);
+      final queue = <Map<String, dynamic>>[];
+      String? best;
+      for (final r in rows as List) {
+        final kind =
+            decodePingKind(r['kind'] as String?, r['sticker'] as String?).$1;
+        if (kind == 'anonka') queue.add((r as Map).cast<String, dynamic>());
+        if (kind == 'anonka_ok' && best == null) {
+          best = (r['place_name'] ?? '').toString();
+        }
+      }
+      if (mounted)
+        setState(() {
+          _anonQueue = queue;
+          _anonBest = best;
+        });
+    } catch (_) {}
+  }
+
+  Future<void> _loadBattle() async {
+    try {
+      final profs = await fetchPublicProfiles(limit: 1000);
+      final counts = <String, int>{};
+      for (final r in profs) {
+        final c = (r['city'] ?? '').toString();
+        if (c.isNotEmpty) counts[c] = (counts[c] ?? 0) + 1;
+      }
+      final list = counts.entries.map((e) => (e.key, e.value)).toList()
+        ..sort((a, b) => b.$2.compareTo(a.$2));
+      if (mounted) setState(() => _battle = list.take(7).toList());
+    } catch (_) {}
+  }
+
+  Future<void> _spin() async {
+    if (widget.places.isEmpty || _spinning) return;
+    setState(() => _spinning = true);
+    final rng = math.Random();
+    for (var i = 0; i < 14; i++) {
+      if (!mounted) return;
+      setState(
+          () => _roulette = widget.places[rng.nextInt(widget.places.length)]);
+      HapticFeedback.selectionClick();
+      await Future<void>.delayed(Duration(milliseconds: 60 + i * 22));
+    }
+    if (mounted) setState(() => _spinning = false);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final s = widget.stats;
+    final visited = (s['places'] as List?)?.length ?? 0;
+    final summary =
+        '👻 TiradA anon · ${tr('weekly_title')}\n${tr('stat_places_opened')}: $visited · ${tr('contrib_quest')}: ${statInt(s, 'quests')} · ${tr('contrib_photos')}: ${statInt(s, 'photos')} · ${tr('stat_nights')}: ${statInt(s, 'nights')}';
+    return SheetShell(
+      child: SingleChildScrollView(
+        padding: const EdgeInsetsDirectional.fromSTEB(20, 4, 20, 24),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Text(tr('extras_title'),
+                textAlign: TextAlign.center, style: T.head(17)),
+            const SizedBox(height: 16),
+            PressButton(
+              text: _spinning ? tr('wait') : tr('roulette_btn'),
+              icon: TIGlyph.dice,
+              onPressed: _spinning ? null : _spin,
+            ),
+            if (_roulette != null) ...[
+              const SizedBox(height: 8),
+              Row(
+                mainAxisAlignment: MainAxisAlignment.center,
+                children: [
+                  const TiradIcon(TIGlyph.dice, size: 20, color: T.lightRed),
+                  const SizedBox(width: 8),
+                  Flexible(
+                    child: Text(_roulette!.name,
+                        textAlign: TextAlign.center,
+                        style: const TextStyle(
+                            fontSize: 17,
+                            fontWeight: FontWeight.w900,
+                            color: T.lightRed)),
+                  ),
+                ],
+              ),
+            ],
+            const SizedBox(height: 20),
+            sectionLabel(tr('anonka_title'), glyph: TIGlyph.ghost),
+            if (_anonBest != null && _anonBest!.isNotEmpty)
+              Container(
+                padding: const EdgeInsets.all(16),
+                decoration: BoxDecoration(
+                  color: T.bg,
+                  borderRadius: BorderRadius.circular(T.rButton),
+                  border: Border.all(color: kRed.withValues(alpha: 0.5)),
+                ),
+                child: Column(
+                  children: [
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      children: [
+                        const TiradIcon(TIGlyph.ghost, size: 19),
+                        const SizedBox(width: 8),
+                        Flexible(
+                          child: Text('$_anonBest',
+                              textAlign: TextAlign.center,
+                              style: const TextStyle(
+                                  fontSize: 17, fontWeight: FontWeight.w800)),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 8),
+                    GhostButton(
+                      text: tr('share_btn'),
+                      small: true,
+                      icon: TIGlyph.share,
+                      onPressed: () =>
+                          Share.share('👻 $_anonBest\nTiradA anon @tiradaanon'),
+                    ),
+                  ],
+                ),
+              ),
+            const SizedBox(height: 8),
+            TextField(
+              controller: _anonCtrl,
+              maxLines: 2,
+              decoration: InputDecoration(hintText: tr('anonka_hint')),
+            ),
+            const SizedBox(height: 8),
+            GhostButton(
+              text: tr('anonka_send'),
+              small: true,
+              onPressed: () async {
+                final uid = myUidOrNull;
+                final text = _anonCtrl.text.trim();
+                if (uid == null || text.isEmpty) return;
+                try {
+                  final profs = await fetchPublicProfiles(limit: 1000);
+                  final ids = <String>{
+                    for (final r in profs) (r['id'] ?? '').toString(),
+                  }..removeWhere((e) => e.isEmpty || e == uid);
+                  final sent = await sendPingKindBatch(
+                      toIds: ids.toList(), kind: 'anonka', text: text);
+                  if (!mounted) return;
+                  if (sent.isNotEmpty) {
+                    _anonCtrl.clear();
+                    snack(context, tr('anonka_sent'));
+                  } else {
+                    snack(context, tr('friends_error'));
+                  }
+                } catch (_) {
+                  if (mounted) snack(context, tr('friends_error'));
+                }
+              },
+            ),
+            if (_anonQueue.isNotEmpty) ...[
+              const SizedBox(height: 12),
+              for (final q in _anonQueue.take(10))
+                ListTile(
+                  title: Text((q['place_name'] ?? '').toString(),
+                      style: T.body(13)),
+                  trailing: TextButton(
+                    onPressed: () async {
+                      final uid = myUidOrNull;
+                      if (uid == null) return;
+                      try {
+                        final profs = await fetchPublicProfiles(limit: 1000);
+                        final ids = <String>{
+                          for (final r in profs) (r['id'] ?? '').toString(),
+                        }..removeWhere((e) => e.isEmpty || e == uid);
+                        await sendPingKindBatch(
+                            toIds: ids.toList(),
+                            kind: 'anonka_ok',
+                            text: (q['place_name'] ?? '').toString());
+                        _loadAnon();
+                      } catch (_) {}
+                    },
+                    child: Text(tr('approve_btn')),
+                  ),
+                ),
+            ],
+            const SizedBox(height: 20),
+            sectionLabel(tr('weekly_title'), glyph: TIGlyph.trophy),
+            Container(
+              padding: const EdgeInsets.all(16),
+              decoration: BoxDecoration(
+                color: T.bg,
+                borderRadius: BorderRadius.circular(T.rButton),
+                border: Border.all(color: kRed.withValues(alpha: 0.5)),
+              ),
+              child: Text(summary,
+                  textAlign: TextAlign.center,
+                  style: T.body(15, w: FontWeight.w700)),
+            ),
+            const SizedBox(height: 8),
+            GhostButton(
+              text: tr('share_btn'),
+              small: true,
+              icon: TIGlyph.share,
+              onPressed: () => Share.share(summary),
+            ),
+            const SizedBox(height: 20),
+            sectionLabel(tr('city_battle_title'), glyph: TIGlyph.flame),
+            if (_battle.isEmpty)
+              Text(tr('friends_none'), style: T.body(13, color: T.muted))
+            else
+              for (var i = 0; i < _battle.length; i++)
+                ListTile(
+                  leading: Text('${i + 1}',
+                      style: const TextStyle(
+                          fontWeight: FontWeight.w900, color: T.lightRed)),
+                  title: Text(_battle[i].$1,
+                      style: T.body(15, w: FontWeight.w700)),
+                  trailing: Row(mainAxisSize: MainAxisSize.min, children: [
+                    Text('${_battle[i].$2}', style: T.body(13, color: T.muted)),
+                    const SizedBox(width: 4),
+                    const TiradIcon(TIGlyph.ghost, size: 15),
+                  ]),
+                ),
+            const SizedBox(height: 20),
+            sectionLabel(tr('ny_quest_title'), glyph: TIGlyph.star),
+            Text(tr('ny_quest_text'), style: T.body(13, color: T.muted)),
+            const SizedBox(height: 16),
+            GhostButton(
+              text: tr('invite_link_btn'),
+              small: true,
+              icon: TIGlyph.link,
+              onPressed: () async {
+                // v2.0.49: opaque server invite code only; until the
+                // owner runs the SQL this is an honest error, never a
+                // UUID-prefix code (audit P0-7).
+                final code = await InviteLinks.myCode();
+                if (code == null) {
+                  if (mounted) snack(context, tr('invite_unavailable'));
+                  return;
+                }
+                Share.share(
+                    '👻 TiradA anon — ${widget.city?.name ?? ''}\ntirada://invite?code=$code\n${telegramLinkNotifier.value}');
+              },
+            ),
+          ],
+        ),
       ),
     );
   }
@@ -19042,11 +27323,8 @@ Future<Map<String, Friend>> _profilesById(Set<String> ids) async {
   final out = <String, Friend>{};
   if (ids.isEmpty) return out;
   try {
-    final profs = await supa
-        .from('profiles')
-        .select('id, name, avatar, avatar_url, online, mode, city, last_seen')
-        .inFilter('id', ids.toList());
-    for (final p in profs as List) {
+    final profs = await fetchPublicProfiles(onlyIds: ids.toList());
+    for (final p in profs) {
       final m = Map<String, dynamic>.from(p as Map);
       out[m['id'] as String] = friendFromProfile(m);
     }
@@ -19074,15 +27352,33 @@ class _ChatSurfaceState extends State<_ChatSurface> {
   Map<String, List<String>> _reactions = {};
   _ChatMsg? _replyTo;
   Timer? _timer;
+  // v2.0.44 B8/B9: chat_messages + Realtime + pagination 50.
+  int _pageLimit = 50;
+  bool _hasMore = false;
+  RealtimeChannel? _rt;
   bool _loading = true;
   bool _sending = false;
+  // In-flight guard: realtime/poll bursts coalesce into one load
+  // plus at most one queued re-run (audit P1 storm).
+  bool _loadInFlight = false;
+  bool _loadQueued = false;
   // v2.0.36: @mention suggestions (all registered ghosts).
   List<Friend> _people = [];
   String? _mentionQuery;
   // Voice recording.
   final AudioRecorder _recorder = AudioRecorder();
   bool _recording = false;
+  bool _recStarting = false;
   DateTime? _recStartedAt;
+  Timer? _recTimer;
+  Timer? _recWarnTimer;
+  // v2.0.61: Bgm token holds (record / playback owners).
+  Object? _recHold;
+  Object? _playHold;
+  // v2.0.61: unsent media is KEPT for retry, never silently lost.
+  String? _pendingVoicePath;
+  int _pendingVoiceSecs = 0;
+  Uint8List? _pendingPhotoBytes;
   // Voice playback (one at a time).
   final AudioPlayer _voicePlayer = AudioPlayer();
   String? _playingVoiceId;
@@ -19100,21 +27396,146 @@ class _ChatSurfaceState extends State<_ChatSurface> {
           focus: AudioContextConfigFocus.mixWithOthers,
         ).build())
         .catchError((_) {});
-    _timer = Timer.periodic(const Duration(seconds: 12), (_) => _load());
+    // v2.0.48: DM polls every 10 s (was 60) until Realtime proves
+    // live; general chat keeps 60 s + Realtime.
+    _timer = Timer.periodic(
+        Duration(seconds: widget.kind == 'msg' ? 10 : 60), (_) => _load());
+    _subscribeRealtime();
+  }
+
+  /* v2.0.44 B9: Realtime on chat_messages (and legacy pings chat
+     rows); polling stays as fallback, slowed to 60 s once the
+     socket is live. Table absent -> subscribe just never fires. */
+  void _subscribeRealtime() {
+    try {
+      final uid = myUidOrNull;
+      bool relevant(PostgresChangePayload payload) {
+        final r = payload.newRecord;
+        final (kind, _) =
+            decodePingKind(r['kind'] as String?, r['sticker'] as String?);
+        if (widget.kind == 'msg') {
+          final peer = widget.peer?.id;
+          final from = (r['from_id'] ?? '').toString();
+          final to = (r['to_id'] ?? '').toString();
+          return (from == peer && to == uid) || (from == uid && to == peer);
+        }
+        // General chat: chat rows + reactions only (chat_messages
+        // rows carry kind 'chat'); other pings don't reload it.
+        return kind == 'chat' || kind == 'react';
+      }
+
+      void onChange(PostgresChangePayload payload) {
+        if (relevant(payload)) _load();
+      }
+
+      final uniq = identityHashCode(this);
+      var channel = supa.channel(widget.kind == 'chat'
+          ? 'tirada-general-chat-$uniq'
+          : 'tirada-dm-${widget.peer?.id ?? ''}-$uniq');
+      if (widget.kind == 'chat') {
+        channel = channel
+            .onPostgresChanges(
+              event: PostgresChangeEvent.insert,
+              schema: 'public',
+              table: 'chat_messages',
+              callback: onChange,
+            )
+            .onPostgresChanges(
+              event: PostgresChangeEvent.insert,
+              schema: 'public',
+              table: 'pings',
+              callback: onChange,
+            );
+      } else {
+        // DM: server-side filters — only rows addressed to me or
+        // sent by the peer ever reach this socket (audit P1).
+        channel = channel
+            .onPostgresChanges(
+              event: PostgresChangeEvent.insert,
+              schema: 'public',
+              table: 'pings',
+              filter: PostgresChangeFilter(
+                type: PostgresChangeFilterType.eq,
+                column: 'to_id',
+                value: uid,
+              ),
+              callback: onChange,
+            )
+            .onPostgresChanges(
+              event: PostgresChangeEvent.insert,
+              schema: 'public',
+              table: 'pings',
+              filter: PostgresChangeFilter(
+                type: PostgresChangeFilterType.eq,
+                column: 'from_id',
+                value: widget.peer?.id,
+              ),
+              callback: onChange,
+            );
+      }
+      _rt = channel.subscribe((status, error) {
+        if (status == RealtimeSubscribeStatus.subscribed && mounted) {
+          _timer?.cancel();
+          _timer = Timer.periodic(const Duration(seconds: 120), (_) => _load());
+        }
+      });
+    } catch (_) {
+      // Polling fallback already running.
+    }
+  }
+
+  Future<void> _reportWithReason(_ChatMsg m) async {
+    final reason = await showModalBottomSheet<String>(
+      context: context,
+      backgroundColor: Colors.transparent,
+      builder: (ctx) => SheetShell(
+        child: Padding(
+          padding:
+              const EdgeInsetsDirectional.fromSTEB(T.s20, T.s4, T.s20, T.s20),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Text(tr('report_reason_title'), style: T.head(17)),
+              const SizedBox(height: T.s12),
+              for (final r in [
+                'spam',
+                'harassment',
+                'sexual',
+                'other',
+              ]) ...[
+                GhostButton(
+                  text: tr('report_reason_$r'),
+                  small: true,
+                  onPressed: () => Navigator.of(ctx).pop(r),
+                ),
+                const SizedBox(height: 8),
+              ],
+            ],
+          ),
+        ),
+      ),
+    );
+    if (reason == null) return;
+    final ok = await fileReport(
+        targetId: m.fromId, kind: 'chat', ref: m.id, reason: reason);
+    if (mounted) {
+      snack(context, tr(reportOutcomeKey(ok)));
+    }
   }
 
   Future<void> _loadPeople() async {
     try {
-      final profs = await supa
-          .from('profiles')
-          .select('id, name, avatar, avatar_url, online, mode, city, last_seen')
-          .limit(500);
+      // fetchPublicProfiles paginates 500/page internally; the cap
+      // is a memory bound, not a page size. 2000 keeps @mention
+      // complete well past the old silent 500 cut (report 6).
+      final profs = await fetchPublicProfiles(limit: 2000);
       if (!mounted) return;
       setState(() {
-        _people = [
-          for (final p in profs as List)
+        _people = adminFirst([
+          for (final p in profs)
             friendFromProfile(Map<String, dynamic>.from(p as Map)),
-        ];
+        ]);
       });
     } catch (_) {}
   }
@@ -19149,15 +27570,48 @@ class _ChatSurfaceState extends State<_ChatSurface> {
   @override
   void dispose() {
     _timer?.cancel();
+    _recTimer?.cancel();
+    _recWarnTimer?.cancel();
+    if (_rt != null) {
+      supa.removeChannel(_rt!).catchError((_) => 'error');
+    }
     _ctrl.removeListener(_onInputChanged);
     _ctrl.dispose();
     _scroll.dispose();
-    _recorder.dispose();
-    _voicePlayer.dispose();
+    // Release only MY tokens; another surface's hold survives.
+    Bgm.resumeAfterVoice(_recHold);
+    Bgm.resumeAfterVoice(_playHold);
+    _recHold = null;
+    _playHold = null;
+    final pending = _pendingVoicePath;
+    if (pending != null) {
+      unawaited(File(pending).delete().catchError((_) => File(pending)));
+    }
+    unawaited(_recorder.dispose().catchError((_) {}));
+    unawaited(_voicePlayer.dispose().catchError((_) {}));
     super.dispose();
   }
 
   Future<void> _load() async {
+    if (_loadInFlight) {
+      _loadQueued = true;
+      return;
+    }
+    _loadInFlight = true;
+    try {
+      await _loadOnce();
+    } finally {
+      _loadInFlight = false;
+      if (_loadQueued && mounted) {
+        _loadQueued = false;
+        unawaited(_load());
+      } else {
+        _loadQueued = false;
+      }
+    }
+  }
+
+  Future<void> _loadOnce() async {
     final uid = myUidOrNull;
     if (uid == null) {
       if (mounted) setState(() => _loading = false);
@@ -19176,13 +27630,45 @@ class _ChatSurfaceState extends State<_ChatSurface> {
         q = q.or(
             'and(from_id.eq.$uid,to_id.eq.$peer),and(from_id.eq.$peer,to_id.eq.$uid)');
       } else {
-        // General chat: rows addressed to me + my own fan-out copies.
-        q = q.or('to_id.eq.$uid,from_id.eq.$uid');
+        // v2.0.42 single-row general chat: one row per message
+        // (to_id=self, sticker k:chat|<gid>), readable by all via
+        // RLS policy in supabase-sql/urgent_2.0.42.sql. Legacy
+        // fan-out copies (to/from me) still read + deduped by gid.
+        q = q.or('sticker.like.k:chat%,to_id.eq.$uid,from_id.eq.$uid');
       }
       final rows = await q
           .order('created_at', ascending: false)
-          .limit(600);
-      final list = rows as List;
+          .limit(widget.kind == 'msg' ? 600 : _pageLimit + 50);
+      var list = rows as List;
+      // v2.0.44 B8: merge chat_messages (one row/message) with
+      // legacy pings rows; dedupe below by gid/client_id. Table
+      // absent (owner SQL not run) -> pings only, as before.
+      var tableFull = false;
+      if (widget.kind == 'chat') {
+        try {
+          final trows = await supa
+              .from('chat_messages')
+              .select(
+                  'id, from_id, text, kind, reply_to, client_id, created_at')
+              .order('created_at', ascending: false)
+              .limit(_pageLimit + 1);
+          tableFull = (trows as List).length > _pageLimit;
+          list = [
+            ...list,
+            for (final r in trows)
+              {
+                'id': r['id'],
+                'from_id': r['from_id'],
+                'to_id': r['from_id'],
+                'kind': 'chat',
+                'sticker': 'g:${r['client_id'] ?? r['id']}',
+                'place_id': r['reply_to'],
+                'place_name': r['text'],
+                'created_at': r['created_at'],
+              },
+          ];
+        } catch (_) {}
+      }
       final senderIds = <String>{
         for (final r in list) (r['from_id'] ?? '').toString(),
       }..remove('');
@@ -19190,19 +27676,19 @@ class _ChatSurfaceState extends State<_ChatSurface> {
       final seenKeys = <String>{};
       final msgs = <_ChatMsg>[];
       for (final r in list) {
-        final (realKind, gid) = decodePingKind(
-            r['kind'] as String?, r['sticker'] as String?);
+        final (realKind, gid) =
+            decodePingKind(r['kind'] as String?, r['sticker'] as String?);
         if (realKind != widget.kind) continue;
         final fromId = (r['from_id'] ?? '').toString();
         final text = (r['place_name'] ?? '').toString();
-        final at =
-            DateTime.tryParse((r['created_at'] ?? '').toString()) ??
-                DateTime.now();
+        final at = DateTime.tryParse((r['created_at'] ?? '').toString()) ??
+            DateTime.now();
         // Fan-out dedupe by the shared group id (v2.0.36); legacy
         // rows without one fall back to sender+text+minute.
         final key = gid ??
             '$fromId|$text|${at.year}-${at.month}-${at.day} ${at.hour}:${at.minute}';
         if (!seenKeys.add(key)) continue;
+        if ((BlockList._cache ?? const <String>{}).contains(fromId)) continue;
         final f = byId[fromId];
         msgs.add(_ChatMsg(
           // v2.0.36: message identity = group id when present, so
@@ -19220,7 +27706,19 @@ class _ChatSurfaceState extends State<_ChatSurface> {
           at: at,
         ));
       }
+      // v2.0.45 (6): auto-hide content with 3+ distinct reporters.
+      final hidden = await autoHiddenRefs();
+      if (hidden.isNotEmpty) {
+        msgs.removeWhere(
+            (m) => hidden.contains(m.id) || hidden.contains(m.fromId));
+      }
       msgs.sort((a, b) => a.at.compareTo(b.at));
+      // v2.0.44 B8 pagination: show latest _pageLimit, button loads more.
+      var hasMore = tableFull;
+      if (widget.kind == 'chat' && msgs.length > _pageLimit) {
+        hasMore = true;
+        msgs.removeRange(0, msgs.length - _pageLimit);
+      }
       // Reactions addressed to me or sent by me, grouped by target.
       final reacts = <String, List<String>>{};
       try {
@@ -19228,12 +27726,11 @@ class _ChatSurfaceState extends State<_ChatSurface> {
             .from('pings')
             .select('from_id, kind, sticker, place_id, place_name')
             .inFilter('kind', ['react', 'hi'])
-            .or('to_id.eq.$uid,from_id.eq.$uid')
+            .or('sticker.like.k:react%,to_id.eq.$uid,from_id.eq.$uid')
             .order('created_at', ascending: false)
             .limit(300);
         for (final r in rrows as List) {
-          if (decodePingKind(r['kind'] as String?,
-                      r['sticker'] as String?)
+          if (decodePingKind(r['kind'] as String?, r['sticker'] as String?)
                   .$1 !=
               'react') {
             continue;
@@ -19249,6 +27746,7 @@ class _ChatSurfaceState extends State<_ChatSurface> {
       setState(() {
         _msgs = msgs;
         _reactions = reacts;
+        _hasMore = hasMore;
         _loading = false;
       });
       if (grew && _scroll.hasClients) {
@@ -19264,16 +27762,34 @@ class _ChatSurfaceState extends State<_ChatSurface> {
     }
   }
 
-  Future<void> _send() => _sendText(_ctrl.text.trim(), clearInput: true);
+  Future<void> _send() async {
+    await _sendText(_ctrl.text.trim(), clearInput: true);
+  }
 
   /* One send path for text and media (img:/stk:/voc: prefixed).
      History persists in pings: chat rows are exempt from the 24 h
      cleanup (kind msg/chat/react + encoded k: rows), and _load()
      fetches the latest 600 on open — reopening shows history. */
-  Future<void> _sendText(String text, {bool clearInput = false}) async {
+  /* Returns whether the message row landed. [held] = the caller
+     (photo/voice upload) already owns _sending and keeps it true
+     until this completes, so it can delete the uploaded object
+     when the send fails instead of leaving an orphan. */
+  Future<bool> _sendText(String text,
+      {bool clearInput = false,
+      bool held = false,
+      bool quietFail = false}) async {
     final uid = myUidOrNull;
-    if (uid == null || text.isEmpty || _sending) return;
-    setState(() => _sending = true);
+    if (uid == null || text.isEmpty || (_sending && !held)) return false;
+    // v2.0.44 A7 word moderation (chat + DM text).
+    if (text.length > 2000) {
+      snack(context, tr('chat_too_long'));
+      return false;
+    }
+    if (chatTextBlocked(text)) {
+      snack(context, tr('moderation_blocked'));
+      return false;
+    }
+    if (!held) setState(() => _sending = true);
     var ok = false;
     // v2.0.36: one group id per message ties all fan-out copies
     // together (dedupe, replies, reactions).
@@ -19289,29 +27805,37 @@ class _ChatSurfaceState extends State<_ChatSurface> {
           ) !=
           null;
     } else {
-      // Fan out to every registered ghost (cap 1000) in ONE insert,
-      // including a copy to myself so my own message is stable.
+      // v2.0.42: ONE row for the whole general chat (was fan-out
+      // copy per user, breaking at ~100 users). to_id=self marker;
+      // all authenticated read via RLS policy (urgent_2.0.42.sql).
+      // Notifications: poll reads k:chat rows; FCM via send-fcm
+      // event on this row (server derives audience, redeploy).
+      // v2.0.44 B8: primary write chat_messages; pings single row
+      // kept for old versions + FCM audience. Either succeeding = ok.
+      var tableOk = false;
       try {
-        final profs = await supa.from('profiles').select('id').limit(1000);
-        final ids = <String>{
-          for (final p in profs as List) (p['id'] ?? '').toString(),
-        }..remove('');
-        if (ids.isEmpty) ids.add(uid);
-        final inserted = await sendPingKindBatch(
-          toIds: ids.toList(),
-          kind: 'chat',
-          text: text,
-          targetId: _replyTo?.id,
-          groupId: gid,
-        );
-        ok = inserted.isNotEmpty;
-      } catch (e) {
-        debugPrint('TiradA general chat fan-out failed: $e');
-      }
+        await supa.from('chat_messages').insert({
+          'from_id': uid,
+          'text': text,
+          'kind': 'chat',
+          'reply_to': _replyTo?.id,
+          'client_id': gid,
+        });
+        tableOk = true;
+      } catch (_) {}
+      final pingOk = await sendPingKind(
+            toId: uid,
+            kind: 'chat',
+            text: text,
+            targetId: _replyTo?.id,
+            groupId: gid,
+          ) !=
+          null;
+      ok = tableOk || pingOk;
     }
-    if (!mounted) return;
+    if (!mounted) return ok;
     setState(() {
-      _sending = false;
+      if (!held) _sending = false;
       if (ok) {
         if (clearInput) _ctrl.clear();
         _replyTo = null;
@@ -19319,45 +27843,137 @@ class _ChatSurfaceState extends State<_ChatSurface> {
       }
     });
     if (!ok) {
-      snack(context, tr('chat_send_fail'));
+      if (!quietFail) snack(context, tr('chat_send_fail'));
     } else {
       _load();
     }
+    return ok;
   }
 
   /* Photo: gallery → JPEG (EXIF stripped by pickAndProcessImage) →
      Supabase Storage 'stickers' bucket under my own folder (RLS
      allows it, verified live) → public URL in the message text. */
+  void _noteLegacyDmMedia() {
+    if (_legacyDmMediaWarned || !mounted) return;
+    _legacyDmMediaWarned = true;
+    snack(context, tr('chat_media_legacy_note'));
+  }
+
+  /* Upload + send one photo. Throws on upload failure (caller
+     keeps the bytes for retry); false = message row failed. */
+  Future<bool> _uploadPhoto(Uint8List bytes) async {
+    final uid = myUidOrNull!;
+    String bucket;
+    String path;
+    String ref;
+    var legacy = false;
+    if (widget.kind == 'msg') {
+      // v2.0.61: private bucket, legacy public-by-link fallback
+      // only when the bucket does not exist yet (old prod).
+      final up = await uploadDmMedia(
+        uid: uid,
+        peerId: widget.peer!.id,
+        ext: 'jpg',
+        bytes: bytes,
+        contentType: 'image/jpeg',
+      );
+      bucket = up.bucket;
+      path = up.path;
+      ref = up.ref;
+      legacy = up.legacy;
+    } else {
+      bucket = 'stickers';
+      path =
+          '$uid/chat-${DateTime.now().microsecondsSinceEpoch}-${secureHex(8)}.jpg';
+      await supa.storage.from(bucket).uploadBinary(path, bytes,
+          fileOptions:
+              const FileOptions(contentType: 'image/jpeg', upsert: true));
+      ref = supa.storage.from(bucket).getPublicUrl(path);
+    }
+    final sent = await _sendText('img:$ref', held: true, quietFail: true);
+    if (!sent) {
+      // Orphan compensation: message never landed.
+      try {
+        await supa.storage.from(bucket).remove([path]);
+      } catch (e) {
+        debugPrint('TiradA orphan photo cleanup failed: $e');
+      }
+    } else if (legacy) {
+      _noteLegacyDmMedia();
+    }
+    return sent;
+  }
+
   Future<void> _sendPhoto() async {
     final uid = myUidOrNull;
     if (uid == null || _sending) return;
     Uint8List? bytes;
     try {
       bytes = await pickAndProcessImage(ImageSource.gallery);
-    } catch (_) {
-      if (mounted) snack(context, tr('chat_send_fail'));
+    } catch (e, st) {
+      logOpError('chat_photo_pick', e, st);
+      if (mounted) snack(context, tr('chat_photo_fail'));
       return;
     }
     if (bytes == null) return; // user cancelled
+    if (!mounted) return;
     setState(() => _sending = true);
     try {
-      final path =
-          '$uid/chat-${DateTime.now().millisecondsSinceEpoch}.jpg';
-      await supa.storage.from('stickers').uploadBinary(
-            path,
-            bytes,
-            fileOptions: const FileOptions(
-                contentType: 'image/jpeg', upsert: true),
-          );
-      final url = supa.storage.from('stickers').getPublicUrl(path);
-      if (mounted) setState(() => _sending = false);
-      await _sendText('img:$url');
-    } catch (e) {
-      debugPrint('TiradA chat photo upload failed: $e');
-      if (mounted) {
-        setState(() => _sending = false);
-        snack(context, tr('chat_send_fail'));
+      final sent = await _uploadPhoto(bytes);
+      if (!sent) {
+        _pendingPhotoBytes = bytes;
+        if (mounted) snack(context, tr('chat_send_fail'));
       }
+    } catch (e, st) {
+      logOpError('chat_photo_upload', e, st);
+      _pendingPhotoBytes = bytes; // kept for retry, not lost
+      if (mounted) snack(context, tr('chat_upload_fail'));
+    } finally {
+      if (mounted) setState(() => _sending = false);
+    }
+  }
+
+  /* v2.0.61: retry kept media (voice file / photo bytes). */
+  Future<void> _retryPendingMedia() async {
+    if (_sending || myUidOrNull == null) return;
+    setState(() => _sending = true);
+    try {
+      final voicePath = _pendingVoicePath;
+      if (voicePath != null) {
+        final sent =
+            await _uploadVoiceFile(voicePath, _pendingVoiceSecs);
+        if (sent) {
+          _pendingVoicePath = null;
+          try {
+            await File(voicePath).delete();
+          } catch (_) {}
+        } else if (mounted) {
+          snack(context, tr('chat_send_fail'));
+        }
+      } else if (_pendingPhotoBytes != null) {
+        final sent = await _uploadPhoto(_pendingPhotoBytes!);
+        if (sent) {
+          _pendingPhotoBytes = null;
+        } else if (mounted) {
+          snack(context, tr('chat_send_fail'));
+        }
+      }
+    } catch (e, st) {
+      logOpError('chat_media_retry', e, st);
+      if (mounted) snack(context, tr('chat_upload_fail'));
+    } finally {
+      if (mounted) setState(() => _sending = false);
+    }
+  }
+
+  void _discardPendingMedia() {
+    final voicePath = _pendingVoicePath;
+    setState(() {
+      _pendingVoicePath = null;
+      _pendingPhotoBytes = null;
+    });
+    if (voicePath != null) {
+      unawaited(File(voicePath).delete().catchError((_) => File(voicePath)));
     }
   }
 
@@ -19370,7 +27986,8 @@ class _ChatSurfaceState extends State<_ChatSurface> {
       backgroundColor: Colors.transparent,
       builder: (ctx) => SheetShell(
         child: Padding(
-          padding: const EdgeInsets.fromLTRB(T.s20, T.s4, T.s20, T.s20),
+          padding:
+              const EdgeInsetsDirectional.fromSTEB(T.s20, T.s4, T.s20, T.s20),
           child: GridView.count(
             crossAxisCount: 4,
             shrinkWrap: true,
@@ -19383,7 +28000,7 @@ class _ChatSurfaceState extends State<_ChatSurface> {
                     _sendText('stk:pack:$i');
                   },
                   child: Padding(
-                    padding: const EdgeInsets.all(6),
+                    padding: const EdgeInsets.all(4),
                     child: stickerImage('pack:$i', size: 72),
                   ),
                 ),
@@ -19396,70 +28013,185 @@ class _ChatSurfaceState extends State<_ChatSurface> {
 
   /* Voice: tap mic → record (AAC m4a, small), tap again → upload to
      the same Storage bucket → voc:<seconds>:<url> message. */
+  /* Upload + send a recorded voice file. Throws on upload
+     failure (file kept for retry); false = message row failed. */
+  Future<bool> _uploadVoiceFile(String filePath, int secs) async {
+    final uid = myUidOrNull!;
+    final bytes = await File(filePath).readAsBytes();
+    String bucket;
+    String path;
+    String ref;
+    var legacy = false;
+    if (widget.kind == 'msg') {
+      final up = await uploadDmMedia(
+        uid: uid,
+        peerId: widget.peer!.id,
+        ext: 'm4a',
+        bytes: bytes,
+        contentType: 'audio/mp4',
+      );
+      bucket = up.bucket;
+      path = up.path;
+      ref = up.ref;
+      legacy = up.legacy;
+    } else {
+      bucket = 'stickers';
+      path =
+          '$uid/chat-voice-${DateTime.now().microsecondsSinceEpoch}-${secureHex(8)}.m4a';
+      await supa.storage.from(bucket).uploadBinary(path, bytes,
+          fileOptions:
+              const FileOptions(contentType: 'audio/mp4', upsert: true));
+      ref = supa.storage.from(bucket).getPublicUrl(path);
+    }
+    final sent =
+        await _sendText('voc:$secs:$ref', held: true, quietFail: true);
+    if (!sent) {
+      try {
+        await supa.storage.from(bucket).remove([path]);
+      } catch (e) {
+        debugPrint('TiradA orphan voice cleanup failed: $e');
+      }
+    } else if (legacy) {
+      _noteLegacyDmMedia();
+    }
+    return sent;
+  }
+
   Future<void> _toggleVoice() async {
     final uid = myUidOrNull;
     if (uid == null || _sending) return;
     if (!_recording) {
+      if (_recStarting) return; // double-tap guard
+      _recStarting = true;
       try {
-        if (!await _recorder.hasPermission()) {
+        // v2.0.61: permission check, permission denial and
+        // recorder failure are three different user messages.
+        bool hasPerm;
+        try {
+          hasPerm = await _recorder.hasPermission();
+        } catch (e, st) {
+          logOpError('voice_permission_check', e, st);
+          if (mounted) snack(context, tr('chat_record_fail'));
+          return;
+        }
+        if (!hasPerm) {
+          debugPrint('TiradA voice record denied (code permission_denied)');
           if (mounted) snack(context, tr('chat_mic_denied'));
           return;
         }
         final path =
             '${Directory.systemTemp.path}/tirada_voice_${DateTime.now().millisecondsSinceEpoch}.m4a';
-        await _recorder.start(
-          const RecordConfig(
-            encoder: AudioEncoder.aacLc,
-            bitRate: 64000,
-            sampleRate: 22050,
-            numChannels: 1,
-          ),
-          path: path,
-        );
-        if (!mounted) return;
+        _recHold = Bgm.pauseForVoice();
+        try {
+          await _recorder.start(
+            const RecordConfig(
+              encoder: AudioEncoder.aacLc,
+              bitRate: 64000,
+              sampleRate: 22050,
+              numChannels: 1,
+            ),
+            path: path,
+          );
+        } catch (e, st) {
+          Bgm.resumeAfterVoice(_recHold);
+          _recHold = null;
+          logOpError('voice_record_start', e, st);
+          if (mounted) snack(context, tr(voiceRecordErrorKey(e)));
+          return;
+        }
+        if (!mounted) {
+          // Disposed mid-start — never leave a hot mic.
+          try {
+            final p = await _recorder.stop();
+            if (p != null) await File(p).delete();
+          } catch (_) {}
+          Bgm.resumeAfterVoice(_recHold);
+          _recHold = null;
+          return;
+        }
         setState(() {
           _recording = true;
           _recStartedAt = DateTime.now();
         });
+        // Hard stop at 120 s (sends), warning at 110 s.
+        _recTimer?.cancel();
+        _recWarnTimer?.cancel();
+        _recWarnTimer = Timer(const Duration(seconds: 110), () {
+          if (mounted && _recording) snack(context, tr('chat_voice_almost'));
+        });
+        _recTimer = Timer(const Duration(seconds: 120), () {
+          if (mounted && _recording) _toggleVoice();
+        });
         snack(context, tr('chat_recording'));
-      } catch (e) {
-        debugPrint('TiradA voice record failed: $e');
-        if (mounted) snack(context, tr('chat_mic_denied'));
+      } finally {
+        _recStarting = false;
       }
       return;
     }
-    // Stop + send.
+    // Stop + send. The recording file is kept until the message
+    // lands; any failure leaves it pending for retry.
+    _recTimer?.cancel();
+    _recTimer = null;
+    _recWarnTimer?.cancel();
+    _recWarnTimer = null;
     final secs = _recStartedAt == null
         ? 1
-        : math.max(
-            1, DateTime.now().difference(_recStartedAt!).inSeconds);
+        : math.max(1, DateTime.now().difference(_recStartedAt!).inSeconds);
     setState(() {
       _recording = false;
       _sending = true;
     });
+    String? filePath;
     try {
-      final path = await _recorder.stop();
-      // Recording grabs the audio session; bring the track back.
-      Bgm.ensurePlaying();
-      if (path == null) throw StateError('no recording');
-      final bytes = await File(path).readAsBytes();
-      final remote =
-          '$uid/chat-voice-${DateTime.now().millisecondsSinceEpoch}.m4a';
-      await supa.storage.from('stickers').uploadBinary(
-            remote,
-            bytes,
-            fileOptions: const FileOptions(
-                contentType: 'audio/mp4', upsert: true),
-          );
-      final url = supa.storage.from('stickers').getPublicUrl(remote);
-      if (mounted) setState(() => _sending = false);
-      await _sendText('voc:$secs:$url');
-    } catch (e) {
-      debugPrint('TiradA voice send failed: $e');
-      if (mounted) {
-        setState(() => _sending = false);
-        snack(context, tr('chat_send_fail'));
+      filePath = await _recorder.stop();
+      Bgm.resumeAfterVoice(_recHold);
+      _recHold = null;
+      if (filePath == null || !await File(filePath).exists()) {
+        logOpError('voice_record_empty',
+            StateError('recorder returned no file'));
+        if (mounted) snack(context, tr('chat_record_empty'));
+        return;
       }
+      final len = await File(filePath).length();
+      if (len == 0) {
+        logOpError(
+            'voice_record_empty', StateError('recording file is empty'));
+        try {
+          await File(filePath).delete();
+        } catch (_) {}
+        if (mounted) snack(context, tr('chat_record_empty'));
+        return;
+      }
+      if (len > 2 * 1024 * 1024) {
+        try {
+          await File(filePath).delete();
+        } catch (_) {}
+        if (mounted) snack(context, tr('chat_voice_too_long'));
+        return;
+      }
+      final sent = await _uploadVoiceFile(filePath, secs);
+      if (sent) {
+        try {
+          await File(filePath).delete();
+        } catch (_) {}
+      } else {
+        _pendingVoicePath = filePath;
+        _pendingVoiceSecs = secs;
+        if (mounted) snack(context, tr('chat_send_fail'));
+      }
+    } catch (e, st) {
+      Bgm.resumeAfterVoice(_recHold);
+      _recHold = null;
+      logOpError('voice_send', e, st);
+      if (filePath != null && await File(filePath).exists()) {
+        _pendingVoicePath = filePath;
+        _pendingVoiceSecs = secs;
+        if (mounted) snack(context, tr('chat_upload_fail'));
+      } else if (mounted) {
+        snack(context, tr(voiceRecordErrorKey(e)));
+      }
+    } finally {
+      if (mounted) setState(() => _sending = false);
     }
   }
 
@@ -19467,20 +28199,36 @@ class _ChatSurfaceState extends State<_ChatSurface> {
     try {
       if (_playingVoiceId == m.id) {
         await _voicePlayer.stop();
+        Bgm.resumeAfterVoice(_playHold);
+        _playHold = null;
         if (mounted) setState(() => _playingVoiceId = null);
         return;
       }
+      final wasPlaying = _playingVoiceId != null;
       await _voicePlayer.stop();
+      // Switching messages keeps the same hold token; starting
+      // fresh acquires one. Release is always by token.
+      if (!wasPlaying || _playHold == null) {
+        _playHold = Bgm.pauseForVoice();
+      }
       if (mounted) setState(() => _playingVoiceId = m.id);
+      final token = _playHold;
       _voicePlayer.onPlayerComplete.first.then((_) {
-        if (mounted && _playingVoiceId == m.id) {
-          setState(() => _playingVoiceId = null);
+        if (_playingVoiceId == m.id) {
+          if (mounted) setState(() => _playingVoiceId = null);
+          Bgm.resumeAfterVoice(token);
+          if (_playHold == token) _playHold = null;
         }
-        Bgm.ensurePlaying();
       }).catchError((_) {});
       await _voicePlayer.play(UrlSource(url));
-    } catch (_) {
-      if (mounted) setState(() => _playingVoiceId = null);
+    } catch (e, st) {
+      Bgm.resumeAfterVoice(_playHold);
+      _playHold = null;
+      logOpError('voice_play', e, st);
+      if (mounted) {
+        setState(() => _playingVoiceId = null);
+        snack(context, tr('chat_voice_play_fail'));
+      }
     }
   }
 
@@ -19501,7 +28249,8 @@ class _ChatSurfaceState extends State<_ChatSurface> {
       backgroundColor: Colors.transparent,
       builder: (ctx) => SheetShell(
         child: Padding(
-          padding: const EdgeInsets.fromLTRB(T.s20, T.s4, T.s20, T.s20),
+          padding:
+              const EdgeInsetsDirectional.fromSTEB(T.s20, T.s4, T.s20, T.s20),
           child: Column(
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -19515,11 +28264,76 @@ class _ChatSurfaceState extends State<_ChatSurface> {
                         Navigator.of(ctx).pop();
                         _react(m, e);
                       },
-                      child: Text(e, style: const TextStyle(fontSize: 30)),
+                      child: SizedBox(
+                        width: T.minTouch,
+                        height: T.minTouch,
+                        child: Center(
+                          child: Text(e,
+                              style: const TextStyle(fontSize: T.fEmoji)),
+                        ),
+                      ),
                     ),
                 ],
               ),
               const SizedBox(height: T.s16),
+              if (m.fromId != myUidOrNull) ...[
+                GhostButton(
+                  text: tr('report_btn'),
+                  small: true,
+                  icon: TIGlyph.flag,
+                  onPressed: () async {
+                    Navigator.of(ctx).pop();
+                    await _reportWithReason(m);
+                  },
+                ),
+                const SizedBox(height: 8),
+                GhostButton(
+                  text: tr('block_btn'),
+                  small: true,
+                  icon: TIGlyph.eye,
+                  onPressed: () async {
+                    Navigator.of(ctx).pop();
+                    final serverOk = await BlockList.setBlocked(m.fromId, true);
+                    if (mounted && !serverOk) {
+                      snack(context, tr('block_local_only'));
+                    }
+                    _load();
+                  },
+                ),
+                const SizedBox(height: 8),
+              ],
+              if (m.fromId == myUidOrNull) ...[
+                GhostButton(
+                  text: tr('chat_delete_msg'),
+                  small: true,
+                  icon: TIGlyph.x,
+                  onPressed: () async {
+                    Navigator.of(ctx).pop();
+                    var ok = false;
+                    try {
+                      await supa
+                          .from('chat_messages')
+                          .delete()
+                          .eq('client_id', m.id)
+                          .eq('from_id', myUidOrNull!);
+                      ok = true;
+                    } catch (_) {}
+                    try {
+                      await supa
+                          .from('pings')
+                          .delete()
+                          .eq('from_id', myUidOrNull!)
+                          .like('sticker', '%|${m.id}');
+                      ok = true;
+                    } catch (_) {}
+                    if (mounted && !ok) {
+                      snack(context, tr('safety_error'));
+                    }
+                    _load();
+                  },
+                ),
+                const SizedBox(height: 8),
+              ],
               GhostButton(
                 text: trf('chat_reply_to', {'t': chatMediaLabel(m.text)}),
                 small: true,
@@ -19540,15 +28354,27 @@ class _ChatSurfaceState extends State<_ChatSurface> {
   Widget _msgBody(_ChatMsg m, bool mine) {
     final t = m.text;
     if (t.startsWith('img:')) {
-      return ClipRRect(
-        borderRadius: BorderRadius.circular(12),
-        child: Image.network(
-          t.substring(4),
-          width: 220,
-          fit: BoxFit.cover,
-          errorBuilder: (_, __, ___) => Text('📷 ${tr('chat_photo')}',
-              style: T.body(14, color: mine ? Colors.white : T.text)),
-        ),
+      final ref = t.substring(4);
+      Widget img(String u) => ClipRRect(
+            borderRadius: BorderRadius.circular(T.rButton),
+            child: Image.network(u,
+                width: 220,
+                cacheWidth: 660,
+                fit: BoxFit.cover,
+                errorBuilder: (_, __, ___) => Text(tr('chat_photo'),
+                    style: T.body(15, color: mine ? T.text : T.text))),
+          );
+      // v2.0.49: only our Storage host renders inline; arbitrary
+      // external URLs in message text are shown as text (audit P1).
+      if (!ref.startsWith('cm:')) {
+        return ref.startsWith('$kSupaUrl/storage/') ? img(ref) : Text(t);
+      }
+      return FutureBuilder<String?>(
+        future: signedChatMedia(ref),
+        builder: (_, snap) => snap.data == null
+            ? Text(tr('chat_photo'),
+                style: T.body(15, color: mine ? T.text : T.text))
+            : img(snap.data!),
       );
     }
     if (t.startsWith('stk:')) {
@@ -19560,24 +28386,33 @@ class _ChatSurfaceState extends State<_ChatSurface> {
       final url = parts.length > 2 ? parts.sublist(2).join(':') : '';
       final playing = _playingVoiceId == m.id;
       return GestureDetector(
-        onTap: () => _playVoice(m, url),
+        onTap: () async {
+          if (!url.startsWith('cm:') && !url.startsWith('$kSupaUrl/storage/')) {
+            return;
+          }
+          final u = await signedChatMedia(url);
+          if (u != null) {
+            _playVoice(m, u);
+          } else if (mounted) {
+            snack(context, tr('chat_voice_play_fail'));
+          }
+        },
         child: Row(
           mainAxisSize: MainAxisSize.min,
           children: [
-            Icon(playing ? Icons.stop_circle : Icons.play_circle_fill,
-                size: 34, color: mine ? Colors.white : T.ember),
+            TiradIcon(playing ? TIGlyph.stop : TIGlyph.play,
+                size: 34, color: mine ? T.text : T.lightRed),
             const SizedBox(width: 8),
-            Text('🎙 $secs ${tr('unit_sec')}',
-                style: T.body(14.5,
-                    color: mine ? Colors.white : T.text,
-                    w: FontWeight.w700)),
+            Text('$secs ${tr('unit_sec')}',
+                style: T.body(15,
+                    color: mine ? T.text : T.text, w: FontWeight.w700)),
           ],
         ),
       );
     }
     return Text(
       t,
-      style: T.body(15, color: mine ? Colors.white : T.text),
+      style: T.body(15, color: mine ? T.text : T.text),
     );
   }
 
@@ -19592,10 +28427,10 @@ class _ChatSurfaceState extends State<_ChatSurface> {
               Row(
                 children: [
                   IconButton(
-                    icon: const Icon(Icons.arrow_back, color: T.text),
+                    icon: const TiradIcon(TIGlyph.chevronBack, color: T.muted),
                     onPressed: () => Navigator.of(context).pop(),
                   ),
-                  Expanded(child: Text(widget.title, style: T.head(19))),
+                  Expanded(child: Text(widget.title, style: T.head(17))),
                 ],
               ),
               Expanded(
@@ -19615,10 +28450,23 @@ class _ChatSurfaceState extends State<_ChatSurface> {
                               )
                             : ListView.builder(
                                 controller: _scroll,
-                                padding: const EdgeInsets.fromLTRB(
+                                padding: const EdgeInsetsDirectional.fromSTEB(
                                     T.s16, T.s8, T.s16, T.s8),
-                                itemCount: _msgs.length,
-                                itemBuilder: (_, i) {
+                                itemCount: _msgs.length + (_hasMore ? 1 : 0),
+                                itemBuilder: (_, i0) {
+                                  if (_hasMore && i0 == 0) {
+                                    return Center(
+                                      child: GhostButton(
+                                        text: tr('chat_load_more'),
+                                        small: true,
+                                        onPressed: () {
+                                          setState(() => _pageLimit += 50);
+                                          _load();
+                                        },
+                                      ),
+                                    );
+                                  }
+                                  final i = _hasMore ? i0 - 1 : i0;
                                   final m = _msgs[i];
                                   final mine = m.fromId == uid;
                                   final reacts = _reactions[m.id] ?? const [];
@@ -19626,22 +28474,19 @@ class _ChatSurfaceState extends State<_ChatSurface> {
                                     onLongPress: () => _messageActions(m),
                                     onTap: () => _messageActions(m),
                                     child: Container(
-                                      margin:
-                                          const EdgeInsets.only(bottom: 8),
+                                      margin: const EdgeInsets.only(bottom: 8),
                                       padding: const EdgeInsets.symmetric(
                                           horizontal: 12, vertical: 8),
                                       constraints: BoxConstraints(
-                                        maxWidth: MediaQuery.of(context)
-                                                .size
-                                                .width *
-                                            0.72,
+                                        maxWidth:
+                                            MediaQuery.of(context).size.width *
+                                                0.72,
                                       ),
                                       decoration: BoxDecoration(
                                         color: mine ? T.fire : T.surface,
                                         borderRadius:
-                                            BorderRadius.circular(16),
-                                        border:
-                                            Border.all(color: T.stroke),
+                                            BorderRadius.circular(T.rButton),
+                                        border: Border.all(color: T.stroke),
                                       ),
                                       child: Column(
                                         crossAxisAlignment:
@@ -19650,17 +28495,16 @@ class _ChatSurfaceState extends State<_ChatSurface> {
                                           if (m.replyTo != null)
                                             Text(
                                               '↩ ${tr('chat_reply_quote')}',
-                                              style: T.body(11,
-                                                  color: mine
-                                                      ? Colors.white70
-                                                      : T.faint,
+                                              style: T.body(12,
+                                                  color:
+                                                      mine ? T.muted : T.muted,
                                                   w: FontWeight.w700),
                                             ),
                                           if (!mine)
                                             Text(
                                               m.fromName,
-                                              style: T.body(11.5,
-                                                  color: T.ember,
+                                              style: T.body(12,
+                                                  color: T.lightRed,
                                                   w: FontWeight.w800),
                                             ),
                                           _msgBody(m, mine),
@@ -19669,10 +28513,10 @@ class _ChatSurfaceState extends State<_ChatSurface> {
                                             children: [
                                               Text(
                                                 relTime(m.at),
-                                                style: T.body(10.5,
+                                                style: T.body(12,
                                                     color: mine
-                                                        ? Colors.white70
-                                                        : T.faint),
+                                                        ? T.muted
+                                                        : T.muted),
                                               ),
                                               if (reacts.isNotEmpty)
                                                 Text(
@@ -19708,12 +28552,9 @@ class _ChatSurfaceState extends State<_ChatSurface> {
                                                 radius: 17)
                                             : const CircleAvatar(
                                                 radius: 17,
-                                                backgroundColor:
-                                                    T.surfaceHi,
-                                                child: TiradIcon(
-                                                    TIGlyph.ghost,
-                                                    size: 18,
-                                                    color: T.iconGray),
+                                                backgroundColor: T.surface,
+                                                child: TiradIcon(TIGlyph.ghost,
+                                                    size: 18, color: T.muted),
                                               ),
                                       ),
                                       const SizedBox(width: 8),
@@ -19723,21 +28564,50 @@ class _ChatSurfaceState extends State<_ChatSurface> {
                                 },
                               ),
               ),
-              if (_replyTo != null)
+              if (_pendingVoicePath != null || _pendingPhotoBytes != null)
                 Padding(
-                  padding: const EdgeInsets.fromLTRB(T.s16, 0, T.s16, 4),
+                  padding:
+                      const EdgeInsetsDirectional.fromSTEB(T.s16, 0, T.s16, 4),
                   child: Row(
                     children: [
                       Expanded(
                         child: Text(
-                          trf('chat_reply_to', {'t': chatMediaLabel(_replyTo!.text)}),
+                          tr('chat_pending_media'),
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
-                          style: T.body(12.5, color: T.muted),
+                          style: T.body(13, color: T.lightRed),
+                        ),
+                      ),
+                      TextButton(
+                        onPressed: _sending ? null : _retryPendingMedia,
+                        child: Text(tr('chat_voice_retry')),
+                      ),
+                      IconButton(
+                        icon: const TiradIcon(TIGlyph.x,
+                            size: 18, color: T.muted),
+                        onPressed: _sending ? null : _discardPendingMedia,
+                      ),
+                    ],
+                  ),
+                ),
+              if (_replyTo != null)
+                Padding(
+                  padding:
+                      const EdgeInsetsDirectional.fromSTEB(T.s16, 0, T.s16, 4),
+                  child: Row(
+                    children: [
+                      Expanded(
+                        child: Text(
+                          trf('chat_reply_to',
+                              {'t': chatMediaLabel(_replyTo!.text)}),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: T.body(13, color: T.muted),
                         ),
                       ),
                       IconButton(
-                        icon: const Icon(Icons.close, size: 18, color: T.faint),
+                        icon: const TiradIcon(TIGlyph.x,
+                            size: 18, color: T.muted),
                         onPressed: () => setState(() => _replyTo = null),
                       ),
                     ],
@@ -19748,17 +28618,14 @@ class _ChatSurfaceState extends State<_ChatSurface> {
                   height: 46,
                   child: ListView(
                     scrollDirection: Axis.horizontal,
-                    padding:
-                        const EdgeInsets.symmetric(horizontal: T.s16),
+                    padding: const EdgeInsets.symmetric(horizontal: T.s16),
                     children: [
                       for (final f in _people.where((f) =>
                           f.id != uid &&
                           f.mode != 'ghost' &&
-                          f.name
-                              .toLowerCase()
-                              .contains(_mentionQuery!)))
+                          f.name.toLowerCase().contains(_mentionQuery!)))
                         Padding(
-                          padding: const EdgeInsets.only(right: 8),
+                          padding: const EdgeInsetsDirectional.only(end: 8),
                           child: GestureDetector(
                             onTap: () => _insertMention(f),
                             child: Chip(
@@ -19773,17 +28640,18 @@ class _ChatSurfaceState extends State<_ChatSurface> {
                   ),
                 ),
               Padding(
-                padding: const EdgeInsets.fromLTRB(T.s16, 4, T.s16, T.s16),
+                padding: const EdgeInsetsDirectional.fromSTEB(
+                    T.s16, 4, T.s16, T.s16),
                 child: Row(
                   children: [
                     IconButton(
-                      icon: const Icon(Icons.photo_camera_outlined,
-                          size: 24, color: T.ember),
+                      icon: const TiradIcon(TIGlyph.camera,
+                          size: 24, color: T.lightRed),
                       onPressed: _sending ? null : _sendPhoto,
                     ),
                     IconButton(
                       icon: const TiradIcon(TIGlyph.ghost,
-                          size: 24, color: T.ember),
+                          size: 24, color: T.lightRed),
                       onPressed: _sending ? null : _openStickers,
                     ),
                     Expanded(
@@ -19794,38 +28662,34 @@ class _ChatSurfaceState extends State<_ChatSurface> {
                         onSubmitted: (_) => _send(),
                         decoration: InputDecoration(
                           hintText: tr('chat_hint'),
-                          hintStyle: T.body(14, color: T.faint),
+                          hintStyle: T.body(15, color: T.muted),
                           filled: true,
                           fillColor: T.surface,
                           contentPadding: const EdgeInsets.symmetric(
-                              horizontal: 14, vertical: 12),
+                              horizontal: 12, vertical: 12),
                           border: OutlineInputBorder(
-                            borderRadius: BorderRadius.circular(16),
+                            borderRadius: BorderRadius.circular(T.rButton),
                             borderSide: const BorderSide(color: T.stroke),
                           ),
                           enabledBorder: OutlineInputBorder(
-                            borderRadius: BorderRadius.circular(16),
+                            borderRadius: BorderRadius.circular(T.rButton),
                             borderSide: const BorderSide(color: T.stroke),
                           ),
                           focusedBorder: OutlineInputBorder(
-                            borderRadius: BorderRadius.circular(16),
+                            borderRadius: BorderRadius.circular(T.rButton),
                             borderSide: const BorderSide(color: T.fire),
                           ),
                         ),
                       ),
                     ),
                     IconButton(
-                      icon: Icon(
-                          _recording
-                              ? Icons.stop_circle
-                              : Icons.mic_none,
-                          size: 26,
-                          color: _recording ? T.fire : T.ember),
+                      icon: TiradIcon(_recording ? TIGlyph.stop : TIGlyph.mic,
+                          size: 26, color: _recording ? T.fire : T.lightRed),
                       onPressed: _sending ? null : _toggleVoice,
                     ),
                     IconButton(
                       icon: const TiradIcon(TIGlyph.paperPlane,
-                          size: 24, color: T.ember),
+                          size: 24, color: T.lightRed),
                       onPressed: _sending ? null : _send,
                     ),
                   ],

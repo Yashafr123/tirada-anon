@@ -1,7 +1,7 @@
 name: tirada_anon
 description: TiradA anon — ghost city quest. Native app.
 publish_to: 'none'
-version: 2.0.39+43
+version: 2.0.61+65
 
 environment:
   sdk: '>=3.3.0 <4.0.0'
@@ -20,12 +20,22 @@ dependencies:
   image: ^4.3.0
   firebase_core: ^3.8.0
   firebase_messaging: ^15.1.6
+  firebase_crashlytics: ^4.1.3
+  app_links: ^6.4.1
   flutter_local_notifications: ^18.0.1
   geolocator: ^14.0.2
   audioplayers: ^6.1.0
   record: ^6.0.0
+  timezone: ^0.10.1
+
+dependency_overrides:
+  # v2.0.50: keep record_web JS assets out of the Android APK
+  record_web:
+    path: third_party/record_web_stub
 
 dev_dependencies:
+  flutter_test:
+    sdk: flutter
   flutter_launcher_icons: ^0.14.3
 
 flutter:
@@ -36,7 +46,7 @@ flutter:
     - assets/map-style.json
     - assets/tasks.json
     - assets/icon.png
-    - assets/audio/blank_shell.mp3.b64
+    - assets/audio/blank_shell.mp3
     - assets/stickers/
   fonts:
     - family: Inter
@@ -65,6 +75,13 @@ flutter:
           weight: 700
         - asset: fonts/Unbounded-Black.ttf
           weight: 900
+
+    - family: NotoSansHebrew
+      fonts:
+        - asset: fonts/NotoSansHebrew-Regular.ttf
+          weight: 400
+        - asset: fonts/NotoSansHebrew-Bold.ttf
+          weight: 700
 
 flutter_launcher_icons:
   android: true

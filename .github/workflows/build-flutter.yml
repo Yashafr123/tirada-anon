@@ -1,175 +1,268 @@
 name: Build native Flutter APK
 
+# v2.0.61 (audit 2.0.60 K1/K2/V7/V8/V9): this is the REAL workflow,
+# in .github/workflows where GitHub executes it. It replaces the
+# ancient scaffold that ran `flutter create`, threw away the repo
+# android/ (RECORD_AUDIO, FGS, backup rules, deep link, signing),
+# hardcoded versionCode 40 / versionName 2.0.36 and overwrote the
+# standing app-latest release with --clobber. The inert copy that
+# used to sit in app-flutter/build-flutter.yml is deleted; this
+# file is the only workflow. Base: the fixed 2.0.56 workflow
+# (SHA-pinned actions, PR verify-only, publish as separate job).
+#
+# 2.0.61 changes on top of that base:
+#  * ABI: split-per-abi APKs (arm64-v8a for a normal phone,
+#    armeabi-v7a, x86_64) PLUS a universal fallback APK. The old
+#    "fail if armeabi/x86_64 present" check contradicted the
+#    universal build; now each split APK must contain ONLY its
+#    ABI and the universal must contain all three.
+#  * Keystore comes from the KEYSTORE_BASE64 secret (base64 of the
+#    .jks), decoded after analyze/test, never on PRs. keystore.enc
+#    is no longer read; if it still exists in the repo the verify
+#    step warns loudly (removing it from git history is the
+#    owner's call). Required secrets: KEYSTORE_BASE64,
+#    KEYSTORE_PASSWORD, KEY_PASSWORD, KEY_ALIAS.
+#  * AAB is built and checksummed but stays a run artifact: the
+#    AAB carries proguard.map / native symbols and must not be a
+#    public release asset. Release assets are the APKs + SHA-256.
+#  * Versioned release, never --clobber, minimal permissions.
 on:
   workflow_dispatch:
+  pull_request:
+    paths:
+      - 'app-flutter/**'
+      - '.github/workflows/build-flutter.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'app-flutter/**'
+      - '.github/workflows/build-flutter.yml'
 
+# Read-only by default; only the publish job below gets write.
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  # Superseded PR runs may cancel; a main run that might publish
+  # a release is never cancelled by a later push.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 60
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+    defaults:
+      run:
+        working-directory: app-flutter
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
         with:
           distribution: 'temurin'
           java-version: '21'
 
-      - uses: subosito/flutter-action@v2
+      # Pinned: floating stable silently changed the toolchain
+      # under the lockfile. Bump deliberately, together with a
+      # local `flutter pub get` + analyze/test run.
+      - uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc # v2
         with:
           channel: 'stable'
+          flutter-version: '3.38.5'
+          cache: true
 
-      - name: Scaffold the Android project and overlay the app sources
+      # Build from the repo's own android/ — never scaffold a
+      # fresh one. Fail here, before any build, if the Android
+      # fixes (permissions, RTL, backup, boot, ABI set) regress.
+      - name: Verify repo android config is present
         run: |
-          mkdir work
-          cd work
-          flutter create --platforms android --project-name tirada_anon --org app.tirada .
-          rm -rf lib test
-          cp -r $GITHUB_WORKSPACE/app-flutter/lib lib
-          cp -r $GITHUB_WORKSPACE/app-flutter/assets assets
-          cp $GITHUB_WORKSPACE/app-flutter/pubspec.yaml pubspec.yaml
-          cp -r $GITHUB_WORKSPACE/app-flutter/fonts fonts
-          ls lib assets
+          set -euo pipefail
+          test -f android/app/src/main/AndroidManifest.xml
+          grep -q 'tirada' android/app/src/main/AndroidManifest.xml
+          grep -q 'RECORD_AUDIO' android/app/src/main/AndroidManifest.xml
+          grep -q 'allowBackup="false"' android/app/src/main/AndroidManifest.xml
+          grep -q 'supportsRtl="true"' android/app/src/main/AndroidManifest.xml
+          grep -q 'RECEIVE_BOOT_COMPLETED' android/app/src/main/AndroidManifest.xml
+          for abi in arm64-v8a armeabi-v7a x86_64; do
+            grep -q "$abi" android/app/build.gradle.kts || { echo "ERROR: $abi missing from gradle abiFilters"; exit 1; }
+          done
+          test -f android/app/google-services.json
+          ls android/app/src/main/res/drawable*/ic_stat_tirada* || ls android/app/src/main/res/ | head -20
+          if [ -f keystore.enc ]; then
+            echo "::warning::keystore.enc is still in the repo. CI no longer reads it (keystore comes from the KEYSTORE_BASE64 secret); remove it from the repo/history."
+          fi
 
-      - name: Patch package id, label, permissions, launch background, signing
-        working-directory: work
+      # Analyze and tests are mandatory and run before any secret
+      # is materialised. PRs stop after this step.
+      - name: Analyze and test
+        run: |
+          flutter pub get --enforce-lockfile
+          flutter analyze --fatal-warnings --fatal-infos
+          flutter test
+
+      - name: Read pubspec version
+        if: github.event_name != 'pull_request'
+        id: ver
+        run: echo "version=$(grep '^version:' pubspec.yaml | awk '{print $2}')" >> "$GITHUB_OUTPUT"
+
+      # Keystore from secret storage only, decoded immediately
+      # before the signed build — after tests, never on PRs.
+      - name: Restore signing keystore from secret
+        if: github.event_name != 'pull_request'
         env:
-          KEYSTORE_B64: ${{ secrets.KEYSTORE_B64 }}
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+        run: |
+          set -euo pipefail
+          if [ -z "${KEYSTORE_BASE64:-}" ]; then
+            echo "::error::KEYSTORE_BASE64 secret is not set; signed build cannot proceed. Create it from the release keystore (base64) in repo secrets."
+            exit 1
+          fi
+          printf '%s' "$KEYSTORE_BASE64" | base64 -d > /tmp/tirada.keystore
+          test -s /tmp/tirada.keystore
+          chmod 600 /tmp/tirada.keystore
+
+      - name: Build signed split-per-abi + universal APKs and AAB
+        if: github.event_name != 'pull_request'
+        env:
+          KEYSTORE_PATH: /tmp/tirada.keystore
           KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
           KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
         run: |
-          openssl enc -d -aes-256-cbc -pbkdf2 -in $GITHUB_WORKSPACE/app-flutter/keystore.enc -out /tmp/tirada.keystore -pass env:KEYSTORE_PASSWORD
-          echo "keystore md5: $(md5sum /tmp/tirada.keystore | cut -d' ' -f1)"
-          echo "secret lengths: store=${#KEYSTORE_PASSWORD} key=${#KEY_PASSWORD} alias=${#KEY_ALIAS} alias=[$KEY_ALIAS]"
-          keytool -list -keystore /tmp/tirada.keystore -storepass "$KEYSTORE_PASSWORD" 2>&1 | head -5
-          keytool -importkeystore -srckeystore /tmp/tirada.keystore -srcstorepass "$KEYSTORE_PASSWORD" -srckeypass "$KEY_PASSWORD" -srcalias "$KEY_ALIAS" -destkeystore /tmp/verify.p12 -deststoretype PKCS12 -deststorepass "$KEYSTORE_PASSWORD" -destkeypass "$KEY_PASSWORD" >/dev/null 2>&1 && echo KEY_READ_OK || { echo KEY_READ_FAILED; exit 1; }
-          python3 - << 'PY'
-          import glob
-          # --- build.gradle.kts: applicationId + version + release signing ---
-          p = 'android/app/build.gradle.kts'
-          s = open(p).read()
-          s = s.replace('applicationId = "app.tirada.tirada_anon"', 'applicationId = "app.tirada.anon"')
-          s = s.replace('versionCode = 1', 'versionCode = 35')
-          s = s.replace('versionName = "1.0"', 'versionName = "2.0.31"')
-          s += '''
+          set -euo pipefail
+          VERSION="$(grep '^version:' pubspec.yaml | awk '{print $2}')"
+          echo "Building TiradA ${VERSION}"
 
-          android {
-              signingConfigs {
-                  create("release") {
-                      storeFile = file("/tmp/tirada.keystore")
-                      storePassword = System.getenv("KEYSTORE_PASSWORD")
-                      keyAlias = System.getenv("KEY_ALIAS")
-                      keyPassword = System.getenv("KEY_PASSWORD")
-                  }
-              }
-              buildTypes {
-                  getByName("release") {
-                      signingConfig = signingConfigs.getByName("release")
-                  }
-              }
-          }
+          # Split-per-abi: a normal arm64 phone downloads only its
+          # ABI instead of the 88 MB universal APK.
+          flutter build apk --release --split-per-abi \
+            --obfuscate --split-debug-info=/tmp/symbols-split
+          cp build/app/outputs/mapping/release/mapping.txt /tmp/mapping-split.txt
+          for abi in arm64-v8a armeabi-v7a x86_64; do
+            src="build/app/outputs/flutter-apk/app-${abi}-release.apk"
+            dst="/tmp/TiradA-${VERSION}-${abi}.apk"
+            test -f "$src"
+            cp "$src" "$dst"
+            # Each split APK must carry ONLY its own ABI.
+            libs="$(unzip -l "$dst" | grep -oE 'lib/[^/]+/' | sort -u || true)"
+            echo "${abi} APK libs: ${libs}"
+            if [ "$libs" != "lib/${abi}/" ]; then
+              echo "ERROR: ${dst} must contain only lib/${abi}/, found: ${libs}"
+              exit 1
+            fi
+          done
 
-          android {
-              compileOptions {
-                  isCoreLibraryDesugaringEnabled = true
-              }
-          }
-          dependencies {
-              coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.4")
-          }
-          '''
-          open(p, 'w').write(s)
-          # --- AndroidManifest: label + permissions ---
-          p = 'android/app/src/main/AndroidManifest.xml'
-          s = open(p).read()
-          s = s.replace('android:label="tirada_anon"', 'android:label="TiradA anon"')
-          perms = '\n    '.join([
-              '<uses-permission android:name="android.permission.INTERNET" />',
-              '<uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />',
-              '<uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />',
-              '<uses-permission android:name="android.permission.ACCESS_BACKGROUND_LOCATION" />',
-              '<uses-permission android:name="android.permission.FOREGROUND_SERVICE" />',
-              '<uses-permission android:name="android.permission.FOREGROUND_SERVICE_LOCATION" />',
-              '<uses-permission android:name="android.permission.CAMERA" />',
-              '<uses-permission android:name="android.permission.ACTIVITY_RECOGNITION" />',
-              '<uses-permission android:name="android.permission.POST_NOTIFICATIONS" />',
-          ]) + '\n    '
-          s = s.replace('<application', perms + '<application', 1)
-          open(p, 'w').write(s)
-          # --- launch background: plain black, no white flash ---
-          for f in glob.glob('android/app/src/main/res/drawable*/launch_background.xml'):
-              open(f, 'w').write('<?xml version="1.0" encoding="utf-8"?>\n'
-                  '<layer-list xmlns:android="http://schemas.android.com/apk/res/android">\n'
-                  '    <item android:drawable="@android:color/black" />\n'
-                  '</layer-list>\n')
-          print('patched')
-          PY
+          # Universal fallback for anything the splits do not fit.
+          flutter build apk --release \
+            --obfuscate --split-debug-info=/tmp/symbols-universal
+          cp build/app/outputs/mapping/release/mapping.txt /tmp/mapping-universal.txt
+          cp build/app/outputs/flutter-apk/app-release.apk "/tmp/TiradA-${VERSION}-universal.apk"
+          for abi in arm64-v8a armeabi-v7a x86_64; do
+            unzip -l "/tmp/TiradA-${VERSION}-universal.apk" | grep -q "lib/${abi}/" \
+              || { echo "ERROR: universal APK missing lib/${abi}/"; exit 1; }
+          done
 
-      - name: Wire Firebase (google-services.json + Gradle plugin)
-        working-directory: work
-        run: |
-          cp $GITHUB_WORKSPACE/app-flutter/google-services.json android/app/google-services.json
-          ls -la android/app/google-services.json
-          python3 - << 'PY'
-          import os, sys
+          # AAB for Play. Artifact-only (see header): it carries
+          # proguard.map / native symbols, never a public asset.
+          flutter build appbundle --release \
+            --obfuscate --split-debug-info=/tmp/symbols-aab
+          cp build/app/outputs/mapping/release/mapping.txt /tmp/mapping-aab.txt
+          cp build/app/outputs/bundle/release/app-release.aab "/tmp/TiradA-${VERSION}.aab"
 
-          def patch_plugins(path, insert_line, marker):
-              if not os.path.exists(path):
-                  return False
-              s = open(path).read()
-              if marker in s:
-                  print(path + ': google-services plugin already present')
-                  return True
-              idx = s.find('plugins {')
-              if idx < 0:
-                  return False
-              nl = s.find('\n', idx)
-              s = s[:nl + 1] + insert_line + '\n' + s[nl + 1:]
-              open(path, 'w').write(s)
-              print(path + ': plugin inserted')
-              return True
+          ls -la /tmp/TiradA-*.apk /tmp/TiradA-*.aab
+          # Checksums travel with every binary.
+          (cd /tmp && for f in TiradA-*.apk TiradA-*.aab; do sha256sum "$f" > "$f.sha256"; done)
+          cat /tmp/TiradA-*.sha256
 
-          ok_settings = False
-          for cand, line in [
-              ('android/settings.gradle.kts', '    id("com.google.gms.google-services") version "4.4.2" apply false'),
-              ('android/settings.gradle', "    id 'com.google.gms.google-services' version '4.4.2' apply false"),
-          ]:
-              if os.path.exists(cand):
-                  ok_settings = patch_plugins(cand, line, 'com.google.gms.google-services')
-                  break
-          ok_app = False
-          for cand, line in [
-              ('android/app/build.gradle.kts', '    id("com.google.gms.google-services")'),
-              ('android/app/build.gradle', "    id 'com.google.gms.google-services'"),
-          ]:
-              if os.path.exists(cand):
-                  ok_app = patch_plugins(cand, line, 'com.google.gms.google-services')
-                  break
-          if not (ok_settings and ok_app):
-              print('ERROR: could not patch google-services plugin into gradle files')
-              sys.exit(1)
-          print('google-services gradle wiring OK')
-          PY
+          # Symbols + R8 mappings: versioned artifact with
+          # retention, never a release asset.
+          tar -czf "/tmp/tirada-symbols-${VERSION}.tar.gz" -C /tmp \
+            symbols-split symbols-universal symbols-aab \
+            mapping-split.txt mapping-universal.txt mapping-aab.txt
+          ls -la "/tmp/tirada-symbols-${VERSION}.tar.gz"
 
-      - name: Build the signed release APK
-        working-directory: work
+      - name: Upload build artifacts
+        if: github.event_name != 'pull_request'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: tirada-release-binaries
+          retention-days: 90
+          path: |
+            /tmp/TiradA-*.apk
+            /tmp/TiradA-*.apk.sha256
+            /tmp/TiradA-*.aab
+            /tmp/TiradA-*.aab.sha256
+          if-no-files-found: error
+
+      # Dart symbols -> Crashlytics. Absent FIREBASE_TOKEN =
+      # loud warning + skip; present-and-failing = step fails
+      # (a configured upload silently not happening leaves
+      # Crashlytics frames obfuscated with nobody noticing).
+      # firebase-tools pinned: this step runs with a secret.
+      - name: Upload Dart symbols to Crashlytics (if configured)
+        if: github.event_name != 'pull_request'
         env:
-          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
-          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
-          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          FIREBASE_TOKEN: ${{ secrets.FIREBASE_TOKEN }}
         run: |
-          flutter pub get
-          dart run flutter_launcher_icons
-          flutter build apk --release
-          cp build/app/outputs/flutter-apk/app-release.apk /tmp/TiradA-flutter.apk
-          ls -la /tmp/TiradA-flutter.apk
+          if [ -z "$FIREBASE_TOKEN" ]; then
+            echo "::warning::FIREBASE_TOKEN secret is not set; Dart symbols stay in the versioned artifact only and Crashlytics Dart frames will be obfuscated."
+            exit 0
+          fi
+          APP_ID="$(python3 -c "import json; print(json.load(open('android/app/google-services.json'))['client'][0]['client_info']['mobilesdk_app_id'])")"
+          for dir in /tmp/symbols-split /tmp/symbols-universal /tmp/symbols-aab; do
+            if ! npx -y firebase-tools@13.35.1 crashlytics:symbols:upload --app="$APP_ID" "$dir"; then
+              echo "::error::Crashlytics symbol upload failed for $dir (FIREBASE_TOKEN is set, so this is a real failure; symbols are still in the artifact)."
+              exit 1
+            fi
+          done
 
-      - name: Publish the APK to the standing release
+      - name: Upload obfuscation symbols
+        if: github.event_name != 'pull_request'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: tirada-symbols-${{ steps.ver.outputs.version }}
+          retention-days: 90
+          path: /tmp/tirada-symbols-*.tar.gz
+          if-no-files-found: error
+
+  # Publication is its own job so contents:write exists only
+  # here and PR runs never reach it.
+  publish:
+    needs: build
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: tirada-release-binaries
+          path: /tmp
+
+      # Versioned release, never overwritten: an existing version
+      # is left alone (bump pubspec to publish again; binaries are
+      # still in the run artifacts). No --clobber, no app-latest.
+      # Assets: split + universal APKs and their SHA-256 files.
+      # The AAB stays in artifacts only (symbols inside).
+      - name: Publish the versioned release
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
-          gh release view app-latest >/dev/null 2>&1 || gh release create app-latest --title "TiradA anon — native app" --notes "Native build"
-          gh release upload app-latest /tmp/TiradA-flutter.apk --clobber
+          set -euo pipefail
+          VERSION="${{ needs.build.outputs.version }}"
+          TAG="app-v${VERSION}"
+          echo "Publishing ${TAG}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "::warning::Release $TAG already exists; not overwriting it. Bump the pubspec version to publish a new build (binaries are in this run's artifacts)."
+            exit 0
+          fi
+          gh release create "$TAG" \
+            /tmp/TiradA-*.apk /tmp/TiradA-*.apk.sha256 \
+            --title "TiradA anon ${VERSION}" \
+            --notes "Native build ${VERSION}: split-per-abi APKs (arm64-v8a for a normal phone) + universal fallback, SHA-256 in the .sha256 assets. AAB is kept in CI artifacts only."
