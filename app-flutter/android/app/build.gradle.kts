@@ -33,7 +33,6 @@ android {
         // v2.0.60: universal APK (arm64 + armeabi-v7a + x86_64) —
         // arm64-only 2.0.48-2.0.59 was incompatible with 32-bit phones,
         // locales limited to the app's three languages.
-        ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64") }
         resourceConfigurations += listOf("en", "ru", "he")
     }
 

@@ -86,9 +86,6 @@ jobs:
           grep -q 'allowBackup="false"' android/app/src/main/AndroidManifest.xml
           grep -q 'supportsRtl="true"' android/app/src/main/AndroidManifest.xml
           grep -q 'RECEIVE_BOOT_COMPLETED' android/app/src/main/AndroidManifest.xml
-          for abi in arm64-v8a armeabi-v7a x86_64; do
-            grep -q "$abi" android/app/build.gradle.kts || { echo "ERROR: $abi missing from gradle abiFilters"; exit 1; }
-          done
           test -f android/app/google-services.json
           ls android/app/src/main/res/drawable*/ic_stat_tirada* || ls android/app/src/main/res/ | head -20
           if [ -f keystore.enc ]; then
