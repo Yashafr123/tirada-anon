@@ -114,13 +114,18 @@ jobs:
         if: github.event_name != 'pull_request'
         env:
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
         run: |
           set -euo pipefail
-          if [ -z "${KEYSTORE_BASE64:-}" ]; then
-            echo "::error::KEYSTORE_BASE64 secret is not set; signed build cannot proceed. Create it from the release keystore (base64) in repo secrets."
+          if [ -n "${KEYSTORE_BASE64:-}" ]; then
+            printf '%s' "$KEYSTORE_BASE64" | base64 -d > /tmp/tirada.keystore
+          elif [ -f keystore.enc ] && [ -n "${KEYSTORE_PASSWORD:-}" ]; then
+            echo "::warning::KEYSTORE_BASE64 not set; decrypting repo keystore.enc with KEYSTORE_PASSWORD secret (legacy path)."
+            openssl enc -d -aes-256-cbc -pbkdf2 -in keystore.enc -out /tmp/tirada.keystore -pass env:KEYSTORE_PASSWORD
+          else
+            echo "::error::No signing keystore available: set KEYSTORE_BASE64 secret or restore keystore.enc."
             exit 1
           fi
-          printf '%s' "$KEYSTORE_BASE64" | base64 -d > /tmp/tirada.keystore
           test -s /tmp/tirada.keystore
           chmod 600 /tmp/tirada.keystore
 
